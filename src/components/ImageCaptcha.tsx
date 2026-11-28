@@ -332,12 +332,14 @@ export function ImageCaptcha({
 
           <TouchableOpacity
             onPress={handleVerify}
+            disabled={selectedIndices.length === 0}
             style={{
               marginTop: 8,
               backgroundColor: themeColors.accent,
               borderRadius: 8,
               paddingVertical: 9,
               alignItems: "center",
+              opacity: selectedIndices.length === 0 ? 0.5 : 1,
             }}
           >
             <Text style={{ color: "#020617", fontSize: 12, fontWeight: "800" }}>

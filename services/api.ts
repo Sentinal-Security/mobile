@@ -230,3 +230,21 @@ export async function fetchPersonalAuditLogs(
     clearTimeout(timer);
   }
 }
+
+export async function logoutMobileSession(ssoToken?: string): Promise<void> {
+  if (!ssoToken) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    await fetch(`${API_BASE_URL}/api/auth/logout`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ssoToken }),
+      signal: controller.signal,
+    });
+  } catch {
+    // Ignore transient network failures during sign-out cleanup
+  } finally {
+    clearTimeout(timer);
+  }
+}

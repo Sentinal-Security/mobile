@@ -10,6 +10,7 @@ import {
   Alert,
   Image,
   Modal,
+  KeyboardAvoidingView,
   Platform,
   AppState,
   Linking,
@@ -33,7 +34,6 @@ import {
   generateTotp,
   getSecondsRemaining,
   parseOtpAuthUri,
-  buildChallengeOptions,
   normalizeBase32Secret,
 } from "@/utils/totp";
 import {
@@ -42,6 +42,7 @@ import {
   unbindDevice,
   fetchAccountActivity,
   loginMobileAccount,
+  logoutMobileSession,
   fetchPersonalAuditLogs,
   WEB_PORTAL_URL,
   type MobileSessionUser,
@@ -60,6 +61,7 @@ import {
   recordAuditLog,
   loadMasterPin,
   saveMasterPin,
+  clearMasterPin,
   verifyHashedPin,
   loadPinLockoutState,
   recordPinFailure,
@@ -90,9 +92,7 @@ interface PendingChallenge {
   id: number;
   userId: number;
   email: string;
-  matchCode: string;
   clientOrigin: string;
-  options: string[];
 }
 
 export default function AuthenticatorScreen() {
@@ -167,9 +167,20 @@ export default function AuthenticatorScreen() {
 
   const activeSessionUser =
     signedInAccounts.find((a) => a.email === activeAccountEmail) || signedInAccounts[0] || null;
-  const visibleAccounts = activeSessionUser
-    ? accounts.filter((a) => a.name?.trim().toLowerCase() === activeSessionUser.email.toLowerCase())
-    : [];
+  const visibleAccounts = useMemo(() => {
+    if (!activeSessionUser) return [];
+    const activeEmail = activeSessionUser.email.trim().toLowerCase();
+    const otherSessionEmails = new Set(
+      signedInAccounts
+        .map((s) => s.email.trim().toLowerCase())
+        .filter((e) => e !== activeEmail)
+    );
+    return accounts.filter((a) => {
+      const accName = (a.name || "").trim().toLowerCase();
+      if (accName === activeEmail) return true;
+      return !otherSessionEmails.has(accName);
+    });
+  }, [accounts, activeSessionUser, signedInAccounts]);
 
   // Audit Logs & Master PIN State
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
@@ -184,6 +195,7 @@ export default function AuthenticatorScreen() {
   // Native dialog and scanner concurrency guards
   const authInFlightRef = useRef(false);
   const scanLockRef = useRef(false);
+  const lastBoundSignaturesRef = useRef<Map<string, string>>(new Map());
   const resolveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const getCameraPermissionRef = useRef(getCameraPermission);
   getCameraPermissionRef.current = getCameraPermission;
@@ -269,6 +281,31 @@ export default function AuthenticatorScreen() {
         if (isMounted) {
           setAccounts(storedAccounts);
         }
+
+        // Hydrate saved multi-account sessions & theme before startup completes to avoid login modal flicker
+        const rawSessions =
+          Platform.OS === "web"
+            ? window.localStorage.getItem(MOBILE_SESSIONS_KEY)
+            : await withTimeout(SecureStore.getItemAsync(MOBILE_SESSIONS_KEY), 1500);
+        if (rawSessions && isMounted) {
+          try {
+            const parsed = JSON.parse(rawSessions);
+            if (Array.isArray(parsed?.accounts)) {
+              setSignedInAccounts(parsed.accounts);
+            }
+            if (parsed?.activeEmail) {
+              setActiveAccountEmail(String(parsed.activeEmail));
+            }
+          } catch {}
+        }
+
+        const savedTheme =
+          Platform.OS === "web"
+            ? window.localStorage.getItem("sentinel_mobile_theme_v1")
+            : await withTimeout(SecureStore.getItemAsync("sentinel_mobile_theme_v1"), 1500);
+        if ((savedTheme === "light" || savedTheme === "dark") && isMounted) {
+          setThemeMode(savedTheme);
+        }
       } catch {
       } finally {
         if (isMounted) {
@@ -333,37 +370,6 @@ export default function AuthenticatorScreen() {
     return () => {
       isMounted = false;
     };
-  }, []);
-
-  // Hydrate multi-account mobile sessions from SecureStore
-  useEffect(() => {
-    const loadSessions = async () => {
-      try {
-        const raw =
-          Platform.OS === "web"
-            ? window.localStorage.getItem(MOBILE_SESSIONS_KEY)
-            : await SecureStore.getItemAsync(MOBILE_SESSIONS_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed?.accounts)) {
-            setSignedInAccounts(parsed.accounts);
-          }
-          if (parsed?.activeEmail) {
-            setActiveAccountEmail(String(parsed.activeEmail));
-          }
-        }
-        const savedTheme =
-          Platform.OS === "web"
-            ? window.localStorage.getItem("sentinel_mobile_theme_v1")
-            : await SecureStore.getItemAsync("sentinel_mobile_theme_v1");
-        if (savedTheme === "light" || savedTheme === "dark") {
-          setThemeMode(savedTheme);
-        }
-      } catch {
-        // Ignore storage read notice
-      }
-    };
-    loadSessions();
   }, []);
 
   const handleToggleTheme = async () => {
@@ -477,6 +483,8 @@ export default function AuthenticatorScreen() {
       if (deviceUuid) {
         try {
           const code = generateTotp(signedUser.mfaSecret);
+          const sig = `${normalizedEmail}|${deviceUuid}|${pushToken || ""}`;
+          lastBoundSignaturesRef.current.set(normalizedEmail, sig);
           bindDevice({
             email: normalizedEmail,
             deviceUuid,
@@ -507,6 +515,10 @@ export default function AuthenticatorScreen() {
 
   const handleSignOutActive = async () => {
     if (!activeSessionUser) return;
+    if (activeSessionUser.ssoToken) {
+      logoutMobileSession(activeSessionUser.ssoToken).catch(() => {});
+    }
+    lastBoundSignaturesRef.current.delete(activeSessionUser.email.trim().toLowerCase());
     const remaining = signedInAccounts.filter(
       (a) => a.email.toLowerCase() !== activeSessionUser.email.toLowerCase()
     );
@@ -525,10 +537,16 @@ export default function AuthenticatorScreen() {
     accounts.forEach((acc) => {
       if (acc.status === "REVOKED" || acc.status === "UNLINKED") return;
       if (acc.name && acc.name.includes("@") && acc.secret) {
+        const normalizedEmail = acc.name.trim().toLowerCase();
+        const sig = `${normalizedEmail}|${deviceUuid}|${pushToken || ""}`;
+        if (lastBoundSignaturesRef.current.get(normalizedEmail) === sig) {
+          return;
+        }
         try {
           const totpCode = generateTotp(acc.secret);
+          lastBoundSignaturesRef.current.set(normalizedEmail, sig);
           bindDevice({
-            email: acc.name.trim().toLowerCase(),
+            email: normalizedEmail,
             deviceUuid,
             deviceName: deviceLabel,
             platform: Platform.OS,
@@ -541,7 +559,9 @@ export default function AuthenticatorScreen() {
                 setClockDriftSeconds(drift);
               }
             })
-            .catch(() => {});
+            .catch(() => {
+              lastBoundSignaturesRef.current.delete(normalizedEmail);
+            });
         } catch {
           // Ignore transient TOTP calculation notice during mount
         }
@@ -557,16 +577,12 @@ export default function AuthenticatorScreen() {
         const data = response?.notification?.request?.content?.data;
         if (data?.challengeId) {
           const chId = Number(data.challengeId);
-          const matchCode = String(data.matchCode || "42");
-          const opts = buildChallengeOptions(matchCode);
-
+          setIsChallengeMinimized(false);
           setPendingChallenge({
             id: chId,
             userId: Number(data.userId || 0),
             email: String(data.email || ""),
-            matchCode,
             clientOrigin: String(data.clientOrigin || "Sentinel Web Portal"),
-            options: opts,
           });
         }
       });
@@ -619,65 +635,60 @@ export default function AuthenticatorScreen() {
         return;
       }
 
-      const emailsToCheck = new Set<string>();
-      if (activeSessionUser?.email) {
-        emailsToCheck.add(activeSessionUser.email.trim().toLowerCase());
-      }
+      const activeEmail = activeSessionUser?.email?.trim().toLowerCase();
+      if (!activeEmail) return;
 
-      if (emailsToCheck.size === 0) return;
-
-      for (const email of emailsToCheck) {
-        if (!isMounted || AppState.currentState !== "active" || authInFlightRef.current) return;
-        try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 4000);
-          const devParam = deviceUuid ? `&deviceUuid=${encodeURIComponent(deviceUuid)}` : "";
-          const res = await fetch(
-            `${API_BASE_URL}/api/mfa/challenge/pending?email=${encodeURIComponent(email)}${devParam}`,
-            { signal: controller.signal }
-          );
-          clearTimeout(timer);
-          if (!res.ok) continue;
-          const json = await res.json();
-          if (json.data?.serverEpochMs) {
-            const drift = Math.round(Math.abs(Date.now() - json.data.serverEpochMs) / 1000);
-            setClockDriftSeconds(drift);
-          }
-          if (json.data?.deviceRevoked || json.data?.mfaDisabled) {
-            const nextStatus: TotpAccount["status"] = json.data.deviceRevoked ? "REVOKED" : "UNLINKED";
-            setAccounts((prev) => {
-              let changed = false;
-              const updated = prev.map((a) => {
-                if (a.name?.trim().toLowerCase() === email && a.status !== nextStatus) {
-                  changed = true;
-                  return { ...a, status: nextStatus };
-                }
-                return a;
-              });
-              if (changed) saveAccountsToVault(updated).catch(() => {});
-              return changed ? updated : prev;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 4000);
+        const devParam = deviceUuid ? `&deviceUuid=${encodeURIComponent(deviceUuid)}` : "";
+        const res = await fetch(
+          `${API_BASE_URL}/api/mfa/challenge/pending?email=${encodeURIComponent(activeEmail)}${devParam}`,
+          { signal: controller.signal }
+        );
+        clearTimeout(timer);
+        if (!res.ok) return;
+        const json = await res.json();
+        if (json.data?.serverEpochMs) {
+          const drift = Math.round(Math.abs(Date.now() - json.data.serverEpochMs) / 1000);
+          setClockDriftSeconds(drift);
+        }
+        if (json.data?.deviceRevoked || json.data?.mfaDisabled) {
+          const nextStatus: TotpAccount["status"] = json.data.deviceRevoked ? "REVOKED" : "UNLINKED";
+          setAccounts((prev) => {
+            let changed = false;
+            const updated = prev.map((a) => {
+              if (a.name?.trim().toLowerCase() === activeEmail && a.status !== nextStatus) {
+                changed = true;
+                return { ...a, status: nextStatus };
+              }
+              return a;
             });
-            continue;
-          }
-          if (json.success && json.data?.hasPending && json.data.challenge) {
-            const ch = json.data.challenge;
-            if (!isMounted || authInFlightRef.current) return;
+            if (changed) saveAccountsToVault(updated).catch(() => {});
+            return changed ? updated : prev;
+          });
+          setPendingChallenge((prev) =>
+            prev && prev.email?.trim().toLowerCase() === activeEmail ? null : prev
+          );
+          return;
+        }
+        if (json.success && json.data?.hasPending && json.data.challenge) {
+          const ch = json.data.challenge;
+          if (!isMounted || authInFlightRef.current) return;
 
-            setPendingChallenge((prev) => {
-              if (prev && prev.id === ch.id) return prev;
-              setIsChallengeMinimized(false);
-              const opts = buildChallengeOptions(String(ch.matchCode || "42"));
-
-              // Schedule native Android system notification banner safely with sound + vibration
-              try {
-                Vibration.vibrate([0, 250, 150, 250]);
+          setPendingChallenge((prev) => {
+            if (prev && prev.id === ch.id) return prev;
+            setIsChallengeMinimized(false);
+            try {
+              Vibration.vibrate([0, 250, 150, 250]);
+              // Notify via system banner only when app is backgrounded so foreground modal does not duplicate
+              if (AppState.currentState !== "active") {
                 Notifications.scheduleNotificationAsync({
                   content: {
                     title: "Sentinel Security Sign-In Request",
-                    body: `Sign-in attempt for ${ch.email}. Select number ${ch.matchCode} on device.`,
+                    body: `Sign-in request for ${ch.email}. Open Sentinel Authenticator to tap YES or NO.`,
                     data: {
                       challengeId: ch.id,
-                      matchCode: ch.matchCode,
                       clientOrigin: ch.clientOrigin,
                       email: ch.email,
                     },
@@ -685,24 +696,25 @@ export default function AuthenticatorScreen() {
                   },
                   trigger: Platform.OS === "android" ? { channelId: "mfa-alerts" } : null,
                 }).catch(() => {});
-              } catch {
-                // Ignore notification trigger notice
               }
+            } catch {
+              // Ignore notification trigger notice
+            }
 
-              return {
-                id: ch.id,
-                userId: ch.userId,
-                email: ch.email,
-                matchCode: ch.matchCode,
-                clientOrigin: ch.clientOrigin || "Sentinel Web Portal",
-                options: opts,
-              };
-            });
-            break;
-          }
-        } catch {
-          // Ignore network errors or aborted requests during polling
+            return {
+              id: ch.id,
+              userId: ch.userId,
+              email: ch.email,
+              clientOrigin: ch.clientOrigin || "Sentinel Web Portal",
+            };
+          });
+        } else if (json.success && !json.data?.hasPending) {
+          setPendingChallenge((prev) =>
+            prev && prev.email?.trim().toLowerCase() === activeEmail ? null : prev
+          );
         }
+      } catch {
+        // Ignore network errors or aborted requests during polling
       }
     };
 
@@ -719,7 +731,7 @@ export default function AuthenticatorScreen() {
         clearInterval(pollInterval);
       }
     };
-  }, [accounts, isLoaded, isStartupComplete, showScanner]);
+  }, [activeSessionUser?.email, deviceUuid, isLoaded, isStartupComplete, showScanner]);
 
 
 
@@ -805,6 +817,12 @@ export default function AuthenticatorScreen() {
       setIsVaultUnlocked(true);
       return;
     }
+    const now = Date.now();
+    if (pinLockoutUntil > now) {
+      const waitSecs = Math.max(1, Math.ceil((pinLockoutUntil - now) / 1000));
+      setPinErrorMessage(`Too many failed PIN attempts. Wait ${waitSecs}s and try again.`);
+      return;
+    }
     if (verifyHashedPin(cleanPin, masterPin)) {
       await resetPinFailures();
       setPinLockoutUntil(0);
@@ -822,8 +840,15 @@ export default function AuthenticatorScreen() {
       });
       setAuditLogs((prev) => [newLog, ...prev]);
     } else {
+      const failureState = await recordPinFailure();
       setEnteredPin("");
-      setPinErrorMessage("Incorrect PIN. Please try again.");
+      if (failureState.lockoutUntil > Date.now()) {
+        setPinLockoutUntil(failureState.lockoutUntil);
+        const waitSecs = Math.max(1, Math.ceil((failureState.lockoutUntil - Date.now()) / 1000));
+        setPinErrorMessage(`Too many incorrect attempts. Locked for ${waitSecs}s.`);
+      } else {
+        setPinErrorMessage("Incorrect PIN. Please try again.");
+      }
     }
   };
 
@@ -890,14 +915,12 @@ export default function AuthenticatorScreen() {
     setAuditLogs((prev) => [newLog, ...prev]);
   };
 
-  // Toggle biometric enforcement preference
+  // Toggle biometric enforcement preference (applies on next lock/background, never kicks user out mid-session)
   const handleToggleBiometrics = async () => {
     const nextVal = !requireBiometrics;
     setRequireBiometrics(nextVal);
     if (!nextVal) {
       setIsVaultUnlocked(true);
-    } else {
-      setIsVaultUnlocked(false);
     }
     await saveVaultSettings({ requireBiometrics: nextVal });
     recordMobileTelemetry({
@@ -1256,10 +1279,10 @@ export default function AuthenticatorScreen() {
       }
     }
 
-    // Direct Base32 key fallback
+    // Direct Base32 key fallback: pass empty name so handleAddAccount can auto-resolve identity from backend
     const cleanSecret = normalizeBase32Secret(data);
     if (cleanSecret.length >= 8 && /^[A-Z2-7]+$/.test(cleanSecret)) {
-      handleAddAccount("Enrolled Account", cleanSecret, "Sentinel IAM");
+      handleAddAccount("", cleanSecret, "");
     } else {
       setShowScanner(false);
       Alert.alert("Invalid QR Code", "Scanned code does not contain a valid Base32 2FA secret.");
@@ -1954,11 +1977,13 @@ export default function AuthenticatorScreen() {
                 <TouchableOpacity
                   style={[styles.portalHelperButton, { marginTop: 8 }]}
                   onPress={async () => {
-                    await saveMasterPin("").catch(() => {});
+                    await clearMasterPin().catch(() => {});
                     setMasterPin(null);
+                    setPinLockoutUntil(0);
                     setEnteredPin("");
                     setPinErrorMessage(null);
-                    setIsVaultUnlocked(true);
+                    setIsPinSetupMode(true);
+                    setIsVaultUnlocked(false);
                     await handleSignOutActive();
                   }}
                 >
@@ -2016,7 +2041,7 @@ export default function AuthenticatorScreen() {
             </Text>
           </TouchableOpacity>
 
-          {requireBiometrics && hasBiometricHardware && (
+          {((requireBiometrics && hasBiometricHardware) || Boolean(masterPin)) && (
             <TouchableOpacity style={styles.quickLockIconBtn} onPress={handleLockApp}>
               <Text style={styles.quickLockIconText}>LOCK</Text>
             </TouchableOpacity>
@@ -2419,82 +2444,98 @@ export default function AuthenticatorScreen() {
           }}
         >
           <View style={styles.pushModalOverlay}>
-            <View style={styles.pushModalCard}>
-              <View style={styles.pushHeaderRow}>
-                <View style={styles.pushStatusDot} />
-                <Text style={styles.pushModalTitle}>
-                  {activeSessionUser ? "ADD SENTINEL ACCOUNT" : "SIGN IN TO SENTINEL"}
-                </Text>
-              </View>
-              <Text style={styles.pushPromptText}>
-                Sign in with your Sentinel Web account. New users must register on the Web Portal first.
-              </Text>
-
-              {loginError && (
-                <View style={styles.pinErrorBanner}>
-                  <Text style={styles.pinErrorBannerText}>{loginError}</Text>
-                </View>
-              )}
-
-              <TextInput
-                style={[styles.pinInputField, { marginBottom: 10, textAlign: "left" }]}
-                placeholder="Email address"
-                placeholderTextColor="#64748b"
-                autoCapitalize="none"
-                keyboardType="email-address"
-                value={loginEmail}
-                onChangeText={setLoginEmail}
-              />
-
-              <TextInput
-                style={[styles.pinInputField, { marginBottom: 12, textAlign: "left" }]}
-                placeholder="Password"
-                placeholderTextColor={themeColors.textMuted}
-                secureTextEntry={true}
-                value={loginPassword}
-                onChangeText={setLoginPassword}
-              />
-
-              {/* Preset 5-Challenge Image-Selection Captcha */}
-              <ImageCaptcha
-                verified={mobileCaptchaVerified}
-                onVerifyChange={(next) => {
-                  setMobileCaptchaVerified(next);
-                  if (next) setLoginError(null);
+            <KeyboardAvoidingView
+              behavior={Platform.OS === "ios" ? "padding" : "height"}
+              style={{ flex: 1, width: "100%" }}
+            >
+              <ScrollView
+                contentContainerStyle={{
+                  flexGrow: 1,
+                  justifyContent: "center",
+                  alignItems: "center",
+                  paddingVertical: 16,
                 }}
-                challengeIndex={captchaIndex}
-                onCycleChallenge={() =>
-                  setCaptchaIndex((prev) => (prev + 1) % IMAGE_CAPTCHA_POOL_LENGTH)
-                }
-                themeColors={themeColors}
-              />
-
-              <TouchableOpacity
-                disabled={loginLoading}
-                style={[styles.primaryUnlockButton, { marginBottom: 8 }]}
-                onPress={handleMobileSignIn}
+                keyboardShouldPersistTaps="handled"
+                showsVerticalScrollIndicator={false}
               >
-                <Text style={styles.primaryUnlockButtonText}>
-                  {loginLoading ? "SIGNING IN..." : "SIGN IN"}
-                </Text>
-              </TouchableOpacity>
+                <View style={styles.pushModalCard}>
+                  <View style={styles.pushHeaderRow}>
+                    <View style={styles.pushStatusDot} />
+                    <Text style={styles.pushModalTitle}>
+                      {activeSessionUser ? "ADD SENTINEL ACCOUNT" : "SIGN IN TO SENTINEL"}
+                    </Text>
+                  </View>
+                  <Text style={styles.pushPromptText}>
+                    Sign in with your Sentinel Web account. New users must register on the Web Portal first.
+                  </Text>
 
-              <TouchableOpacity
-                style={[styles.portalHelperButton, { marginBottom: 8 }]}
-                onPress={() => Linking.openURL(`${WEB_PORTAL_URL}/register`)}
-              >
-                <Text style={styles.portalHelperButtonText}>REGISTER ON WEB PORTAL</Text>
-              </TouchableOpacity>
+                  {loginError && (
+                    <View style={styles.pinErrorBanner}>
+                      <Text style={styles.pinErrorBannerText}>{loginError}</Text>
+                    </View>
+                  )}
 
-              {activeSessionUser && (
-                <TouchableOpacity
-                  style={styles.portalHelperButton}
-                  onPress={() => setShowAccountLoginModal(false)}
-                >
-                  <Text style={styles.portalHelperButtonText}>CANCEL</Text>
-                </TouchableOpacity>
-              )}
-            </View>
+                  <TextInput
+                    style={[styles.pinInputField, { marginBottom: 10, textAlign: "left", letterSpacing: 0 }]}
+                    placeholder="Email address"
+                    placeholderTextColor={themeColors.textMuted}
+                    autoCapitalize="none"
+                    keyboardType="email-address"
+                    value={loginEmail}
+                    onChangeText={setLoginEmail}
+                  />
+
+                  <TextInput
+                    style={[styles.pinInputField, { marginBottom: 12, textAlign: "left", letterSpacing: 0 }]}
+                    placeholder="Password"
+                    placeholderTextColor={themeColors.textMuted}
+                    secureTextEntry={true}
+                    value={loginPassword}
+                    onChangeText={setLoginPassword}
+                  />
+
+                  {/* Preset 5-Challenge Image-Selection Captcha */}
+                  <ImageCaptcha
+                    verified={mobileCaptchaVerified}
+                    onVerifyChange={(next) => {
+                      setMobileCaptchaVerified(next);
+                      if (next) setLoginError(null);
+                    }}
+                    challengeIndex={captchaIndex}
+                    onCycleChallenge={() =>
+                      setCaptchaIndex((prev) => (prev + 1) % IMAGE_CAPTCHA_POOL_LENGTH)
+                    }
+                    themeColors={themeColors}
+                  />
+
+                  <TouchableOpacity
+                    disabled={loginLoading}
+                    style={[styles.primaryUnlockButton, { marginBottom: 8 }]}
+                    onPress={handleMobileSignIn}
+                  >
+                    <Text style={styles.primaryUnlockButtonText}>
+                      {loginLoading ? "SIGNING IN..." : "SIGN IN"}
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[styles.portalHelperButton, { marginBottom: 8 }]}
+                    onPress={() => Linking.openURL(`${WEB_PORTAL_URL}/register`)}
+                  >
+                    <Text style={styles.portalHelperButtonText}>REGISTER ON WEB PORTAL</Text>
+                  </TouchableOpacity>
+
+                  {activeSessionUser && (
+                    <TouchableOpacity
+                      style={styles.portalHelperButton}
+                      onPress={() => setShowAccountLoginModal(false)}
+                    >
+                      <Text style={styles.portalHelperButtonText}>CANCEL</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              </ScrollView>
+            </KeyboardAvoidingView>
           </View>
         </Modal>
       )}
@@ -2506,7 +2547,7 @@ export default function AuthenticatorScreen() {
 const createStyles = (colors: ThemeColors) => StyleSheet.create({
   outerRoot: {
     flex: 1,
-    backgroundColor: "#03060c",
+    backgroundColor: colors.bgPage,
     alignItems: "center",
     width: "100%",
   },
@@ -2519,16 +2560,16 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   },
   bottomDock: {
     flexDirection: "row",
-    backgroundColor: "rgba(7, 12, 22, 0.95)",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.3)",
+    borderColor: colors.borderAccent,
     borderRadius: 30,
     padding: 4,
     width: "100%",
     maxWidth: 420,
     shadowColor: "#000",
     shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.45,
+    shadowOpacity: colors.mode === "dark" ? 0.45 : 0.14,
     shadowRadius: 10,
     elevation: 8,
   },
@@ -2549,7 +2590,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     letterSpacing: 0.6,
   },
   dockTabTextActive: {
-    color: "#050811",
+    color: colors.accentFg,
     fontWeight: "800",
   },
   listContentWithDock: {
@@ -2560,12 +2601,12 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   },
   accountCardCopied: {
     borderColor: colors.accent,
-    backgroundColor: "rgba(84, 244, 252, 0.08)",
+    backgroundColor: colors.accentSoft,
   },
   copyPill: {
-    backgroundColor: "rgba(15, 23, 42, 0.8)",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.25)",
+    borderColor: colors.borderAccent,
     paddingHorizontal: 8,
     paddingVertical: 4,
     borderRadius: 4,
@@ -2581,7 +2622,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     letterSpacing: 0.6,
   },
   copyPillTextActive: {
-    color: "#050811",
+    color: colors.accentFg,
     fontWeight: "800",
   },
   cardProgressRow: {
@@ -2634,7 +2675,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     flex: 1,
     width: "100%",
     maxWidth: 480,
-    backgroundColor: "#050811",
+    backgroundColor: colors.bgPage,
     justifyContent: "center",
     alignItems: "center",
     paddingHorizontal: 24,
@@ -2649,16 +2690,16 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     height: 68,
     borderRadius: 14,
     borderWidth: 1.5,
-    borderColor: "rgba(84, 244, 252, 0.4)",
+    borderColor: colors.borderAccent,
     marginBottom: 16,
   },
   lockBadge: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    backgroundColor: "rgba(15, 23, 42, 0.8)",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.25)",
+    borderColor: colors.borderAccent,
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 4,
@@ -2701,14 +2742,14 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     marginBottom: 12,
   },
   primaryUnlockButtonText: {
-    color: "#050811",
+    color: colors.accentFg,
     fontSize: 12,
     fontWeight: "800",
     letterSpacing: 1,
   },
   portalHelperButton: {
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.3)",
+    borderColor: colors.borderAccent,
     width: "100%",
     paddingVertical: 12,
     borderRadius: 8,
@@ -2732,9 +2773,9 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     marginBottom: 2,
   },
   quickLockIconBtn: {
-    backgroundColor: "rgba(15, 23, 42, 0.8)",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
-    borderColor: "rgba(244, 63, 94, 0.4)",
+    borderColor: colors.dangerBorder,
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 6,
@@ -2765,9 +2806,9 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     width: "100%",
   },
   welcomeCard: {
-    backgroundColor: "rgba(15, 23, 42, 0.85)",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.25)",
+    borderColor: colors.borderAccent,
     borderRadius: 10,
     padding: 20,
     alignItems: "center",
@@ -2808,14 +2849,14 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     justifyContent: "center",
   },
   welcomePrimaryBtnText: {
-    color: "#050811",
+    color: colors.accentFg,
     fontSize: 11,
     fontWeight: "800",
     letterSpacing: 0.8,
   },
   welcomePortalBtn: {
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.3)",
+    borderColor: colors.borderAccent,
     paddingVertical: 11,
     borderRadius: 6,
     alignItems: "center",
@@ -2828,7 +2869,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     letterSpacing: 0.6,
   },
   instructionCard: {
-    backgroundColor: "rgba(7, 12, 22, 0.7)",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
     borderColor: colors.borderSubtle,
     borderRadius: 8,
@@ -2849,9 +2890,9 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     marginBottom: 6,
   },
   resourceButton: {
-    backgroundColor: "rgba(5, 8, 17, 0.8)",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.25)",
+    borderColor: colors.borderAccent,
     paddingVertical: 12,
     borderRadius: 6,
     alignItems: "center",
@@ -2866,7 +2907,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   },
   navBar: {
     flexDirection: "row",
-    backgroundColor: "rgba(15, 23, 42, 0.95)",
+    backgroundColor: colors.bgCard,
     borderRadius: 8,
     borderWidth: 1,
     borderColor: colors.borderAccent,
@@ -2891,7 +2932,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     letterSpacing: 0.6,
   },
   navTabTextActive: {
-    color: "#050811",
+    color: colors.accentFg,
     fontWeight: "800",
   },
   tabContentFlex: {
@@ -2914,15 +2955,15 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     marginTop: 14,
   },
   emptyActionButtonText: {
-    color: "#000000",
+    color: colors.accentFg,
     fontSize: 11,
     fontWeight: "800",
     letterSpacing: 0.8,
   },
   securitySectionCard: {
-    backgroundColor: "rgba(15, 23, 42, 0.85)",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.25)",
+    borderColor: colors.borderAccent,
     borderRadius: 8,
     padding: 14,
     marginBottom: 14,
@@ -2963,7 +3004,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    backgroundColor: "rgba(5, 8, 17, 0.8)",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
     borderColor: colors.borderAccent,
     borderRadius: 6,
@@ -2994,7 +3035,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     borderColor: colors.textMuted,
   },
   switchPillActive: {
-    backgroundColor: "rgba(16, 185, 129, 0.2)",
+    backgroundColor: colors.successSoft,
     borderColor: colors.success,
   },
   switchPillText: {
@@ -3012,7 +3053,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     maxWidth: 480,
     paddingHorizontal: 16,
     paddingTop: 12,
-    backgroundColor: "#050811",
+    backgroundColor: colors.bgPage,
     position: "relative",
     overflow: "hidden",
   },
@@ -3020,7 +3061,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     marginBottom: 12,
     paddingBottom: 12,
     borderBottomWidth: 1,
-    borderBottomColor: "rgba(84, 244, 252, 0.15)",
+    borderBottomColor: colors.borderSubtle,
   },
   headerLeft: {
     flexDirection: "row",
@@ -3077,7 +3118,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   statusPill: {
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: "rgba(15, 23, 42, 0.8)",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
     borderColor: colors.borderAccent,
     paddingHorizontal: 6,
@@ -3107,17 +3148,17 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     fontFamily: "monospace",
   },
   vaultLockedCard: {
-    backgroundColor: "rgba(15, 23, 42, 0.85)",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
-    borderColor: "rgba(245, 158, 11, 0.4)",
+    borderColor: colors.warningBorder,
     borderRadius: 8,
     padding: 10,
     marginBottom: 12,
   },
   vaultUnlockedCard: {
-    backgroundColor: "rgba(15, 23, 42, 0.85)",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
-    borderColor: "rgba(16, 185, 129, 0.35)",
+    borderColor: colors.successBorder,
     borderRadius: 8,
     padding: 10,
     marginBottom: 12,
@@ -3875,9 +3916,9 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     gap: 10,
   },
   auditItem: {
-    backgroundColor: "rgba(7, 12, 22, 0.85)",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.15)",
+    borderColor: colors.borderSubtle,
     borderRadius: 6,
     padding: 12,
   },
@@ -3931,7 +3972,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   auditItemTitle: {
     fontSize: 12,
     fontWeight: "700",
-    color: "#e2e8f0",
+    color: colors.textPrimary,
     marginBottom: 2,
   },
   auditItemDetails: {
@@ -3984,9 +4025,9 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     letterSpacing: 0.8,
   },
   pinInputField: {
-    backgroundColor: "rgba(15, 23, 42, 0.8)",
+    backgroundColor: colors.bgInput,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.25)",
+    borderColor: colors.borderAccent,
     borderRadius: 8,
     paddingHorizontal: 14,
     paddingVertical: 12,

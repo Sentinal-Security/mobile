@@ -214,16 +214,3 @@ export function parseOtpAuthUri(rawUri: string): ParsedOtpAuth | null {
   }
   return { secret, issuer, accountName };
 }
-
-export function buildChallengeOptions(matchCode: string): string[] {
-  const parsed = Number.parseInt(matchCode, 10);
-  const target = Number.isFinite(parsed) && parsed >= 10 && parsed <= 99 ? parsed : 42;
-  const options = new Set<string>([String(target)]);
-  const offsets = [17, 43, 29, 61, 7];
-  for (const offset of offsets) {
-    if (options.size >= 3) break;
-    const decoy = ((target + offset) % 90) + 10;
-    options.add(String(decoy));
-  }
-  return Array.from(options).sort();
-}

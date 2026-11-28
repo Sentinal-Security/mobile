@@ -28,6 +28,7 @@ const DEVICE_UUID_KEY = "sentinel_device_uuid";
 const LEGACY_DEVICE_UUID_KEY = "@sentinel_device_uuid";
 const PIN_LOCKOUT_KEY = "sentinel_pin_lockout";
 const AUDIT_LOGS_SECURE_KEY = "sentinel_audit_logs";
+const SECURE_STORE_MAX_BYTES = 1800;
 
 function getSecureStoreWriteOptions(): SecureStore.SecureStoreOptions {
   if (Platform.OS === "ios") {
@@ -99,13 +100,15 @@ export async function loadAccountsFromVault(): Promise<TotpAccount[]> {
       const legacyData = await AsyncStorage.getItem(LEGACY_STORAGE_KEY);
       if (legacyData) {
         const parsedLegacy = JSON.parse(legacyData);
-        if (Array.isArray(parsedLegacy) && parsedLegacy.length > 0) {
-          await SecureStore.setItemAsync(
-            SECURE_STORE_KEY,
-            JSON.stringify(parsedLegacy),
-            getSecureStoreWriteOptions()
-          );
-          await AsyncStorage.removeItem(LEGACY_STORAGE_KEY);
+        if (Array.isArray(parsedLegacy)) {
+          if (parsedLegacy.length > 0 && legacyData.length <= SECURE_STORE_MAX_BYTES) {
+            await SecureStore.setItemAsync(
+              SECURE_STORE_KEY,
+              JSON.stringify(parsedLegacy),
+              getSecureStoreWriteOptions()
+            ).catch(() => {});
+            await AsyncStorage.removeItem(LEGACY_STORAGE_KEY).catch(() => {});
+          }
           return parsedLegacy;
         }
       }
@@ -124,23 +127,27 @@ export async function loadAccountsFromVault(): Promise<TotpAccount[]> {
 }
 
 /**
- * Persists enrolled TOTP accounts into hardware KeyStore with fallback.
+ * Persists enrolled TOTP accounts into hardware KeyStore when within the 2KB
+ * Android KeyStore limit, falling back to AsyncStorage for larger vaults.
  */
 export async function saveAccountsToVault(accounts: TotpAccount[]): Promise<boolean> {
+  const serialized = JSON.stringify(accounts);
   try {
     const isSecureAvailable = await isHardwareVaultAvailable();
-    const serialized = JSON.stringify(accounts);
 
-    if (isSecureAvailable) {
+    if (isSecureAvailable && serialized.length <= SECURE_STORE_MAX_BYTES) {
       await SecureStore.setItemAsync(SECURE_STORE_KEY, serialized, getSecureStoreWriteOptions());
-      return true;
-    } else {
-      await AsyncStorage.setItem(LEGACY_STORAGE_KEY, serialized);
+      await AsyncStorage.removeItem(LEGACY_STORAGE_KEY).catch(() => {});
       return true;
     }
+    await AsyncStorage.setItem(LEGACY_STORAGE_KEY, serialized);
+    if (isSecureAvailable) {
+      await SecureStore.deleteItemAsync(SECURE_STORE_KEY).catch(() => {});
+    }
+    return true;
   } catch {
     try {
-      await AsyncStorage.setItem(LEGACY_STORAGE_KEY, JSON.stringify(accounts));
+      await AsyncStorage.setItem(LEGACY_STORAGE_KEY, serialized);
       return true;
     } catch {
       return false;
@@ -223,12 +230,14 @@ export async function loadAuditLogs(): Promise<AuditLogEntry[]> {
       if (legacyRaw) {
         const parsed = JSON.parse(legacyRaw);
         if (Array.isArray(parsed)) {
-          await SecureStore.setItemAsync(
-            AUDIT_LOGS_SECURE_KEY,
-            JSON.stringify(parsed.slice(0, 40)),
-            getSecureStoreWriteOptions()
-          ).catch(() => {});
-          await AsyncStorage.removeItem(AUDIT_LOGS_KEY).catch(() => {});
+          if (legacyRaw.length <= SECURE_STORE_MAX_BYTES) {
+            await SecureStore.setItemAsync(
+              AUDIT_LOGS_SECURE_KEY,
+              JSON.stringify(parsed.slice(0, 40)),
+              getSecureStoreWriteOptions()
+            ).catch(() => {});
+            await AsyncStorage.removeItem(AUDIT_LOGS_KEY).catch(() => {});
+          }
           return parsed;
         }
       }
@@ -256,12 +265,21 @@ export async function recordAuditLog(
     const updated = [newLog, ...existing].slice(0, 40);
     const serialized = JSON.stringify(updated);
     const isSecure = await isHardwareVaultAvailable();
-    if (isSecure) {
+    if (isSecure && serialized.length <= SECURE_STORE_MAX_BYTES) {
       await SecureStore.setItemAsync(AUDIT_LOGS_SECURE_KEY, serialized, getSecureStoreWriteOptions());
+      await AsyncStorage.removeItem(AUDIT_LOGS_KEY).catch(() => {});
     } else {
       await AsyncStorage.setItem(AUDIT_LOGS_KEY, serialized);
+      if (isSecure) {
+        await SecureStore.deleteItemAsync(AUDIT_LOGS_SECURE_KEY).catch(() => {});
+      }
     }
-  } catch {}
+  } catch {
+    try {
+      const existing = await loadAuditLogs();
+      await AsyncStorage.setItem(AUDIT_LOGS_KEY, JSON.stringify([newLog, ...existing].slice(0, 40)));
+    } catch {}
+  }
   return newLog;
 }
 
@@ -363,4 +381,15 @@ export async function recordPinFailure(): Promise<PinLockoutState> {
 
 export async function resetPinFailures(): Promise<void> {
   await AsyncStorage.removeItem(PIN_LOCKOUT_KEY).catch(() => {});
+}
+
+export async function clearMasterPin(): Promise<void> {
+  try {
+    const isSecure = await isHardwareVaultAvailable();
+    if (isSecure) {
+      await SecureStore.deleteItemAsync(MASTER_PIN_KEY).catch(() => {});
+    }
+  } catch {}
+  await AsyncStorage.removeItem(LEGACY_MASTER_PIN_KEY).catch(() => {});
+  await resetPinFailures();
 }
