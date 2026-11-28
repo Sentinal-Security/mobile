@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useMemo } from "react";
 import {
   View,
   Text,
@@ -10,9 +10,11 @@ import {
   Alert,
   Image,
   Modal,
+  KeyboardAvoidingView,
   Platform,
   AppState,
   Linking,
+  Vibration,
   useWindowDimensions,
   type NativeSyntheticEvent,
   type NativeScrollEvent,
@@ -24,27 +26,46 @@ import { CameraView, useCameraPermissions } from "expo-camera";
 import * as Notifications from "expo-notifications";
 import * as LocalAuthentication from "expo-local-authentication";
 import * as SplashScreen from "expo-splash-screen";
+import * as Device from "expo-device";
+import * as SecureStore from "expo-secure-store";
+import { DARK_COLORS, LIGHT_COLORS, type ThemeColors } from "../theme/colors";
+import { ImageCaptcha, IMAGE_CAPTCHA_POOL_LENGTH } from "../components/ImageCaptcha";
 import {
   generateTotp,
   getSecondsRemaining,
   parseOtpAuthUri,
-  buildChallengeOptions,
   normalizeBase32Secret,
 } from "@/utils/totp";
-import { recordMobileTelemetry } from "../../services/api";
+import {
+  recordMobileTelemetry,
+  bindDevice,
+  unbindDevice,
+  fetchAccountActivity,
+  loginMobileAccount,
+  logoutMobileSession,
+  fetchPersonalAuditLogs,
+  WEB_PORTAL_URL,
+  type MobileSessionUser,
+  type ServerAuditLogEntry,
+} from "../../services/api";
 import {
   TotpAccount,
   AuditLogEntry,
   isHardwareVaultAvailable,
+  getOrCreateDeviceUuid,
   loadAccountsFromVault,
   saveAccountsToVault,
   loadVaultSettings,
   saveVaultSettings,
   loadAuditLogs,
   recordAuditLog,
-  clearAuditLogs,
   loadMasterPin,
   saveMasterPin,
+  clearMasterPin,
+  verifyHashedPin,
+  loadPinLockoutState,
+  recordPinFailure,
+  resetPinFailures,
 } from "@/utils/vault";
 
 async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
@@ -71,9 +92,7 @@ interface PendingChallenge {
   id: number;
   userId: number;
   email: string;
-  matchCode: string;
   clientOrigin: string;
-  options: string[];
 }
 
 export default function AuthenticatorScreen() {
@@ -113,12 +132,60 @@ export default function AuthenticatorScreen() {
 
   // Out-of-band Push Challenge
   const [pendingChallenge, setPendingChallenge] = useState<PendingChallenge | null>(null);
+  const [isChallengeMinimized, setIsChallengeMinimized] = useState(false);
   const [respondingChallenge, setRespondingChallenge] = useState(false);
   const [pushToken, setPushToken] = useState<string | null>(null);
+  const [notificationPermissionGranted, setNotificationPermissionGranted] = useState(false);
+  const [deviceUuid, setDeviceUuid] = useState<string | null>(null);
+  const deviceLabel = Device.modelName || Device.deviceName || `Sentinel ${Platform.OS.toUpperCase()}`;
+
+  // Clock Skew & Per-Account Server Activity
+  const [clockDriftSeconds, setClockDriftSeconds] = useState<number>(0);
+  const [activityAccount, setActivityAccount] = useState<TotpAccount | null>(null);
+  const [serverActivityLogs, setServerActivityLogs] = useState<ServerAuditLogEntry[]>([]);
+  const [loadingActivity, setLoadingActivity] = useState(false);
+  const [activityError, setActivityError] = useState<string | null>(null);
+
+  // Per-Account Mobile Login, Account Switcher & Personal Audit Logs
+  const MOBILE_SESSIONS_KEY = "sentinel_mobile_sessions_v1";
+  const [signedInAccounts, setSignedInAccounts] = useState<MobileSessionUser[]>([]);
+  const [activeAccountEmail, setActiveAccountEmail] = useState<string | null>(null);
+  const [showAccountLoginModal, setShowAccountLoginModal] = useState(false);
+  const [showAccountSwitcherModal, setShowAccountSwitcherModal] = useState(false);
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginLoading, setLoginLoading] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [mobileCaptchaVerified, setMobileCaptchaVerified] = useState(false);
+  const [captchaIndex, setCaptchaIndex] = useState(0);
+  const [themeMode, setThemeMode] = useState<"dark" | "light">("dark");
+  const themeColors = themeMode === "light" ? LIGHT_COLORS : DARK_COLORS;
+  const styles = useMemo(() => createStyles(themeColors), [themeColors]);
+  const [personalLogs, setPersonalLogs] = useState<ServerAuditLogEntry[]>([]);
+  const [personalLogsLoading, setPersonalLogsLoading] = useState(false);
+  const [personalLogsError, setPersonalLogsError] = useState<string | null>(null);
+
+  const activeSessionUser =
+    signedInAccounts.find((a) => a.email === activeAccountEmail) || signedInAccounts[0] || null;
+  const visibleAccounts = useMemo(() => {
+    if (!activeSessionUser) return [];
+    const activeEmail = activeSessionUser.email.trim().toLowerCase();
+    const otherSessionEmails = new Set(
+      signedInAccounts
+        .map((s) => s.email.trim().toLowerCase())
+        .filter((e) => e !== activeEmail)
+    );
+    return accounts.filter((a) => {
+      const accName = (a.name || "").trim().toLowerCase();
+      if (accName === activeEmail) return true;
+      return !otherSessionEmails.has(accName);
+    });
+  }, [accounts, activeSessionUser, signedInAccounts]);
 
   // Audit Logs & Master PIN State
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [masterPin, setMasterPin] = useState<string | null>(null);
+  const [pinLockoutUntil, setPinLockoutUntil] = useState<number>(0);
   const [isPinSetupMode, setIsPinSetupMode] = useState(false);
   const [enteredPin, setEnteredPin] = useState("");
   const [setupPin, setSetupPin] = useState("");
@@ -128,6 +195,8 @@ export default function AuthenticatorScreen() {
   // Native dialog and scanner concurrency guards
   const authInFlightRef = useRef(false);
   const scanLockRef = useRef(false);
+  const lastBoundSignaturesRef = useRef<Map<string, string>>(new Map());
+  const resolveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const getCameraPermissionRef = useRef(getCameraPermission);
   getCameraPermissionRef.current = getCameraPermission;
 
@@ -168,6 +237,17 @@ export default function AuthenticatorScreen() {
           }
         }
 
+        const [storedUuid, lockoutState] = await Promise.all([
+          withTimeout(getOrCreateDeviceUuid(), 1500),
+          withTimeout(loadPinLockoutState(), 1500),
+        ]);
+        if (isMounted && storedUuid) {
+          setDeviceUuid(storedUuid);
+        }
+        if (isMounted && lockoutState && lockoutState.lockoutUntil > Date.now()) {
+          setPinLockoutUntil(lockoutState.lockoutUntil);
+        }
+
         const storedLogs = (await withTimeout(loadAuditLogs(), 2000)) ?? [];
         if (isMounted) {
           setAuditLogs(storedLogs);
@@ -200,6 +280,31 @@ export default function AuthenticatorScreen() {
         const storedAccounts = (await withTimeout(loadAccountsFromVault(), 2000)) ?? [];
         if (isMounted) {
           setAccounts(storedAccounts);
+        }
+
+        // Hydrate saved multi-account sessions & theme before startup completes to avoid login modal flicker
+        const rawSessions =
+          Platform.OS === "web"
+            ? window.localStorage.getItem(MOBILE_SESSIONS_KEY)
+            : await withTimeout(SecureStore.getItemAsync(MOBILE_SESSIONS_KEY), 1500);
+        if (rawSessions && isMounted) {
+          try {
+            const parsed = JSON.parse(rawSessions);
+            if (Array.isArray(parsed?.accounts)) {
+              setSignedInAccounts(parsed.accounts);
+            }
+            if (parsed?.activeEmail) {
+              setActiveAccountEmail(String(parsed.activeEmail));
+            }
+          } catch {}
+        }
+
+        const savedTheme =
+          Platform.OS === "web"
+            ? window.localStorage.getItem("sentinel_mobile_theme_v1")
+            : await withTimeout(SecureStore.getItemAsync("sentinel_mobile_theme_v1"), 1500);
+        if ((savedTheme === "light" || savedTheme === "dark") && isMounted) {
+          setThemeMode(savedTheme);
         }
       } catch {
       } finally {
@@ -241,9 +346,12 @@ export default function AuthenticatorScreen() {
 
         const permStatus = await withTimeout(Notifications.getPermissionsAsync(), 1500);
         let granted = permStatus?.status === "granted";
-        if (!granted && Platform.OS !== "android") {
-          const reqRes = await withTimeout(Notifications.requestPermissionsAsync(), 2000);
+        if (!granted) {
+          const reqRes = await withTimeout(Notifications.requestPermissionsAsync(), 2500);
           granted = reqRes?.status === "granted";
+        }
+        if (isMounted) {
+          setNotificationPermissionGranted(granted);
         }
 
         if (granted && isMounted) {
@@ -264,34 +372,202 @@ export default function AuthenticatorScreen() {
     };
   }, []);
 
-  // Sync device push token to backend for enrolled accounts with proof of possession
+  const handleToggleTheme = async () => {
+    const next: "dark" | "light" = themeMode === "dark" ? "light" : "dark";
+    setThemeMode(next);
+    try {
+      if (Platform.OS === "web") {
+        window.localStorage.setItem("sentinel_mobile_theme_v1", next);
+      } else {
+        await SecureStore.setItemAsync("sentinel_mobile_theme_v1", next);
+      }
+    } catch {
+      // Ignore storage write notice
+    }
+  };
+
+  const resetMobileCaptcha = () => {
+    setCaptchaIndex((prev) => (prev + 1) % IMAGE_CAPTCHA_POOL_LENGTH);
+    setMobileCaptchaVerified(false);
+  };
+
+  const persistMobileSessions = async (nextAccounts: MobileSessionUser[], nextActiveEmail: string | null) => {
+    try {
+      const payload = JSON.stringify({ accounts: nextAccounts, activeEmail: nextActiveEmail });
+      if (Platform.OS === "web") {
+        window.localStorage.setItem(MOBILE_SESSIONS_KEY, payload);
+      } else {
+        await SecureStore.setItemAsync(MOBILE_SESSIONS_KEY, payload);
+      }
+    } catch {
+      // Ignore storage write notice
+    }
+  };
+
+  const loadPersonalLogsForAccount = async (account: MobileSessionUser | null) => {
+    if (!account?.userId) {
+      setPersonalLogs([]);
+      return;
+    }
+    setPersonalLogsLoading(true);
+    setPersonalLogsError(null);
+    const res = await fetchPersonalAuditLogs(account.userId, 30);
+    setPersonalLogsLoading(false);
+    if (res.success && Array.isArray(res.data)) {
+      setPersonalLogs(res.data);
+    } else {
+      setPersonalLogsError(res.message || "Could not load account activity logs.");
+    }
+  };
+
   useEffect(() => {
-    if (!pushToken || !isStartupComplete) return;
+    if (activeSessionUser?.userId) {
+      loadPersonalLogsForAccount(activeSessionUser);
+    } else {
+      setPersonalLogs([]);
+    }
+  }, [activeSessionUser?.userId]);
+
+  const handleMobileSignIn = async () => {
+    if (!loginEmail.trim() || !loginPassword) {
+      setLoginError("Please enter your email and password.");
+      return;
+    }
+    if (!mobileCaptchaVerified) {
+      setLoginError("Please complete the human verification captcha.");
+      return;
+    }
+    setLoginLoading(true);
+    setLoginError(null);
+    const res = await loginMobileAccount(loginEmail, loginPassword);
+    setLoginLoading(false);
+
+    if (!res.success || !res.user) {
+      setLoginError(res.message || "Invalid email or password.");
+      return;
+    }
+
+    const signedUser = res.user;
+    const merged = [
+      signedUser,
+      ...signedInAccounts.filter((a) => a.email.toLowerCase() !== signedUser.email.toLowerCase()),
+    ];
+    setSignedInAccounts(merged);
+    setActiveAccountEmail(signedUser.email);
+    await persistMobileSessions(merged, signedUser.email);
+
+    // Auto-pair TOTP & bind device for this signed-in account (1 account = 1 tied device)
+    if (signedUser.mfaSecret) {
+      const normalizedEmail = signedUser.email.trim().toLowerCase();
+      setAccounts((prev) => {
+        const exists = prev.some((a) => a.name?.trim().toLowerCase() === normalizedEmail);
+        const nextAccounts: TotpAccount[] = exists
+          ? prev.map((a) =>
+              a.name?.trim().toLowerCase() === normalizedEmail
+                ? { ...a, secret: signedUser.mfaSecret!, status: "ACTIVE" }
+                : a
+            )
+          : [
+              {
+                id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                name: normalizedEmail,
+                issuer: "Sentinel Security",
+                secret: signedUser.mfaSecret!,
+                status: "ACTIVE",
+              },
+              ...prev,
+            ];
+        saveAccountsToVault(nextAccounts).catch(() => {});
+        return nextAccounts;
+      });
+      if (deviceUuid) {
+        try {
+          const code = generateTotp(signedUser.mfaSecret);
+          const sig = `${normalizedEmail}|${deviceUuid}|${pushToken || ""}`;
+          lastBoundSignaturesRef.current.set(normalizedEmail, sig);
+          bindDevice({
+            email: normalizedEmail,
+            deviceUuid,
+            deviceName: deviceLabel,
+            platform: Platform.OS,
+            pushToken,
+            totpCode: code,
+          }).catch(() => {});
+        } catch {
+          // Ignore TOTP generation notice
+        }
+      }
+    }
+
+    setShowAccountLoginModal(false);
+    setShowAccountSwitcherModal(false);
+    setLoginEmail("");
+    setLoginPassword("");
+    resetMobileCaptcha();
+  };
+
+  const handleSwitchAccount = async (email: string) => {
+    setActiveAccountEmail(email);
+    setPendingChallenge(null);
+    await persistMobileSessions(signedInAccounts, email);
+    setShowAccountSwitcherModal(false);
+  };
+
+  const handleSignOutActive = async () => {
+    if (!activeSessionUser) return;
+    if (activeSessionUser.ssoToken) {
+      logoutMobileSession(activeSessionUser.ssoToken).catch(() => {});
+    }
+    lastBoundSignaturesRef.current.delete(activeSessionUser.email.trim().toLowerCase());
+    const remaining = signedInAccounts.filter(
+      (a) => a.email.toLowerCase() !== activeSessionUser.email.toLowerCase()
+    );
+    const nextEmail = remaining[0]?.email || null;
+    setSignedInAccounts(remaining);
+    setActiveAccountEmail(nextEmail);
+    setPendingChallenge(null);
+    await persistMobileSessions(remaining, nextEmail);
+    setShowAccountSwitcherModal(false);
+  };
+
+  // Bind this physical device to enrolled Sentinel accounts with proof of possession
+  useEffect(() => {
+    if (!deviceUuid || !isStartupComplete) return;
 
     accounts.forEach((acc) => {
+      if (acc.status === "REVOKED" || acc.status === "UNLINKED") return;
       if (acc.name && acc.name.includes("@") && acc.secret) {
+        const normalizedEmail = acc.name.trim().toLowerCase();
+        const sig = `${normalizedEmail}|${deviceUuid}|${pushToken || ""}`;
+        if (lastBoundSignaturesRef.current.get(normalizedEmail) === sig) {
+          return;
+        }
         try {
           const totpCode = generateTotp(acc.secret);
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 4000);
-          fetch(`${API_BASE_URL}/api/mfa/register-device`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              email: acc.name.trim().toLowerCase(),
-              pushToken,
-              totpCode,
-            }),
-            signal: controller.signal,
+          lastBoundSignaturesRef.current.set(normalizedEmail, sig);
+          bindDevice({
+            email: normalizedEmail,
+            deviceUuid,
+            deviceName: deviceLabel,
+            platform: Platform.OS,
+            pushToken,
+            totpCode,
           })
-            .then(() => clearTimeout(timer))
-            .catch(() => clearTimeout(timer));
+            .then((res) => {
+              if (res?.data?.serverEpochMs) {
+                const drift = Math.round(Math.abs(Date.now() - res.data.serverEpochMs) / 1000);
+                setClockDriftSeconds(drift);
+              }
+            })
+            .catch(() => {
+              lastBoundSignaturesRef.current.delete(normalizedEmail);
+            });
         } catch {
           // Ignore transient TOTP calculation notice during mount
         }
       }
     });
-  }, [pushToken, accounts, isStartupComplete]);
+  }, [pushToken, deviceUuid, accounts, isStartupComplete]);
 
   // Handle tap on system push notification banner
   useEffect(() => {
@@ -301,16 +577,12 @@ export default function AuthenticatorScreen() {
         const data = response?.notification?.request?.content?.data;
         if (data?.challengeId) {
           const chId = Number(data.challengeId);
-          const matchCode = String(data.matchCode || "42");
-          const opts = buildChallengeOptions(matchCode);
-
+          setIsChallengeMinimized(false);
           setPendingChallenge({
             id: chId,
             userId: Number(data.userId || 0),
             email: String(data.email || ""),
-            matchCode,
             clientOrigin: String(data.clientOrigin || "Sentinel Web Portal"),
-            options: opts,
           });
         }
       });
@@ -363,69 +635,86 @@ export default function AuthenticatorScreen() {
         return;
       }
 
-      const emailsToCheck = new Set<string>();
-      accounts.forEach((acc) => {
-        if (acc.name && acc.name.includes("@")) {
-          emailsToCheck.add(acc.name.trim().toLowerCase());
+      const activeEmail = activeSessionUser?.email?.trim().toLowerCase();
+      if (!activeEmail) return;
+
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 4000);
+        const devParam = deviceUuid ? `&deviceUuid=${encodeURIComponent(deviceUuid)}` : "";
+        const res = await fetch(
+          `${API_BASE_URL}/api/mfa/challenge/pending?email=${encodeURIComponent(activeEmail)}${devParam}`,
+          { signal: controller.signal }
+        );
+        clearTimeout(timer);
+        if (!res.ok) return;
+        const json = await res.json();
+        if (json.data?.serverEpochMs) {
+          const drift = Math.round(Math.abs(Date.now() - json.data.serverEpochMs) / 1000);
+          setClockDriftSeconds(drift);
         }
-      });
-
-      if (emailsToCheck.size === 0) return;
-
-      for (const email of emailsToCheck) {
-        if (!isMounted || AppState.currentState !== "active" || authInFlightRef.current) return;
-        try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 4000);
-          const res = await fetch(
-            `${API_BASE_URL}/api/mfa/challenge/pending?email=${encodeURIComponent(email)}`,
-            { signal: controller.signal }
+        if (json.data?.deviceRevoked || json.data?.mfaDisabled) {
+          const nextStatus: TotpAccount["status"] = json.data.deviceRevoked ? "REVOKED" : "UNLINKED";
+          setAccounts((prev) => {
+            let changed = false;
+            const updated = prev.map((a) => {
+              if (a.name?.trim().toLowerCase() === activeEmail && a.status !== nextStatus) {
+                changed = true;
+                return { ...a, status: nextStatus };
+              }
+              return a;
+            });
+            if (changed) saveAccountsToVault(updated).catch(() => {});
+            return changed ? updated : prev;
+          });
+          setPendingChallenge((prev) =>
+            prev && prev.email?.trim().toLowerCase() === activeEmail ? null : prev
           );
-          clearTimeout(timer);
-          if (!res.ok) continue;
-          const json = await res.json();
-          if (json.success && json.data?.hasPending && json.data.challenge) {
-            const ch = json.data.challenge;
-            if (!isMounted || authInFlightRef.current) return;
+          return;
+        }
+        if (json.success && json.data?.hasPending && json.data.challenge) {
+          const ch = json.data.challenge;
+          if (!isMounted || authInFlightRef.current) return;
 
-            setPendingChallenge((prev) => {
-              if (prev && prev.id === ch.id) return prev;
-              const opts = buildChallengeOptions(String(ch.matchCode || "42"));
-
-              // Schedule native Android system notification banner safely
-              try {
+          setPendingChallenge((prev) => {
+            if (prev && prev.id === ch.id) return prev;
+            setIsChallengeMinimized(false);
+            try {
+              Vibration.vibrate([0, 250, 150, 250]);
+              // Notify via system banner only when app is backgrounded so foreground modal does not duplicate
+              if (AppState.currentState !== "active") {
                 Notifications.scheduleNotificationAsync({
                   content: {
                     title: "Sentinel Security Sign-In Request",
-                    body: `Sign-in attempt for ${ch.email}. Select number ${ch.matchCode} on device.`,
+                    body: `Sign-in request for ${ch.email}. Open Sentinel Authenticator to tap YES or NO.`,
                     data: {
                       challengeId: ch.id,
-                      matchCode: ch.matchCode,
                       clientOrigin: ch.clientOrigin,
                       email: ch.email,
                     },
                     sound: "default",
                   },
-                  trigger: null,
+                  trigger: Platform.OS === "android" ? { channelId: "mfa-alerts" } : null,
                 }).catch(() => {});
-              } catch {
-                // Ignore notification trigger notice
               }
+            } catch {
+              // Ignore notification trigger notice
+            }
 
-              return {
-                id: ch.id,
-                userId: ch.userId,
-                email: ch.email,
-                matchCode: ch.matchCode,
-                clientOrigin: ch.clientOrigin || "Sentinel Web Portal",
-                options: opts,
-              };
-            });
-            break;
-          }
-        } catch {
-          // Ignore network errors or aborted requests during polling
+            return {
+              id: ch.id,
+              userId: ch.userId,
+              email: ch.email,
+              clientOrigin: ch.clientOrigin || "Sentinel Web Portal",
+            };
+          });
+        } else if (json.success && !json.data?.hasPending) {
+          setPendingChallenge((prev) =>
+            prev && prev.email?.trim().toLowerCase() === activeEmail ? null : prev
+          );
         }
+      } catch {
+        // Ignore network errors or aborted requests during polling
       }
     };
 
@@ -442,7 +731,7 @@ export default function AuthenticatorScreen() {
         clearInterval(pollInterval);
       }
     };
-  }, [accounts, isLoaded, isStartupComplete, showScanner]);
+  }, [activeSessionUser?.email, deviceUuid, isLoaded, isStartupComplete, showScanner]);
 
 
 
@@ -503,8 +792,10 @@ export default function AuthenticatorScreen() {
       setPinErrorMessage("PIN confirmation does not match. Please re-enter.");
       return;
     }
-    await saveMasterPin(cleanPin);
-    setMasterPin(cleanPin);
+    const storedHash = await saveMasterPin(cleanPin);
+    await resetPinFailures();
+    setPinLockoutUntil(0);
+    setMasterPin(storedHash || cleanPin);
     setIsPinSetupMode(false);
     setIsVaultUnlocked(true);
     setPinErrorMessage(null);
@@ -514,7 +805,7 @@ export default function AuthenticatorScreen() {
     const newLog = await recordAuditLog({
       eventType: "PIN_CONFIGURED",
       title: "Master Security PIN Configured",
-      details: "Configured fallback security PIN for authenticator access",
+      details: "Configured hashed fallback security PIN for authenticator access",
     });
     setAuditLogs((prev) => [newLog, ...prev]);
     Alert.alert("Security PIN Configured", "Your Master PIN is active. Use this PIN whenever unlocking the authenticator.");
@@ -526,7 +817,19 @@ export default function AuthenticatorScreen() {
       setIsVaultUnlocked(true);
       return;
     }
-    if (cleanPin === masterPin) {
+    const now = Date.now();
+    if (pinLockoutUntil > now) {
+      const waitSecs = Math.max(1, Math.ceil((pinLockoutUntil - now) / 1000));
+      setPinErrorMessage(`Too many failed PIN attempts. Wait ${waitSecs}s and try again.`);
+      return;
+    }
+    if (verifyHashedPin(cleanPin, masterPin)) {
+      await resetPinFailures();
+      setPinLockoutUntil(0);
+      if (!masterPin.startsWith("v1$")) {
+        const migrated = await saveMasterPin(cleanPin);
+        if (migrated) setMasterPin(migrated);
+      }
       setIsVaultUnlocked(true);
       setEnteredPin("");
       setPinErrorMessage(null);
@@ -537,8 +840,15 @@ export default function AuthenticatorScreen() {
       });
       setAuditLogs((prev) => [newLog, ...prev]);
     } else {
-      setPinErrorMessage("Incorrect PIN. Please try again.");
+      const failureState = await recordPinFailure();
       setEnteredPin("");
+      if (failureState.lockoutUntil > Date.now()) {
+        setPinLockoutUntil(failureState.lockoutUntil);
+        const waitSecs = Math.max(1, Math.ceil((failureState.lockoutUntil - Date.now()) / 1000));
+        setPinErrorMessage(`Too many incorrect attempts. Locked for ${waitSecs}s.`);
+      } else {
+        setPinErrorMessage("Incorrect PIN. Please try again.");
+      }
     }
   };
 
@@ -605,14 +915,12 @@ export default function AuthenticatorScreen() {
     setAuditLogs((prev) => [newLog, ...prev]);
   };
 
-  // Toggle biometric enforcement preference
+  // Toggle biometric enforcement preference (applies on next lock/background, never kicks user out mid-session)
   const handleToggleBiometrics = async () => {
     const nextVal = !requireBiometrics;
     setRequireBiometrics(nextVal);
     if (!nextVal) {
       setIsVaultUnlocked(true);
-    } else {
-      setIsVaultUnlocked(false);
     }
     await saveVaultSettings({ requireBiometrics: nextVal });
     recordMobileTelemetry({
@@ -665,6 +973,8 @@ export default function AuthenticatorScreen() {
           challengeId: pendingChallenge.id,
           action,
           selectedCode,
+          deviceUuid,
+          deviceName: deviceLabel,
         }),
         signal: controller.signal,
       });
@@ -759,9 +1069,17 @@ export default function AuthenticatorScreen() {
         setResolvedIdentity(null);
       } else {
         setManualValidationError(null);
-        resolveSecretIdentity(clean);
+        if (resolveDebounceRef.current) {
+          clearTimeout(resolveDebounceRef.current);
+        }
+        resolveDebounceRef.current = setTimeout(() => {
+          resolveSecretIdentity(clean);
+        }, 500);
       }
     } else {
+      if (resolveDebounceRef.current) {
+        clearTimeout(resolveDebounceRef.current);
+      }
       setManualValidationError(null);
       setResolvedIdentity(null);
     }
@@ -855,8 +1173,47 @@ export default function AuthenticatorScreen() {
     setAccountToDelete(account);
   };
 
+  const handleOpenAccountActivity = async (account: TotpAccount) => {
+    setActivityAccount(account);
+    setServerActivityLogs([]);
+    setActivityError(null);
+
+    if (!account.name || !account.name.includes("@") || !deviceUuid) {
+      setActivityError("Server activity is available for Sentinel email-bound accounts.");
+      return;
+    }
+
+    setLoadingActivity(true);
+    try {
+      const totpCode = generateTotp(account.secret);
+      const res = await fetchAccountActivity({
+        email: account.name.trim().toLowerCase(),
+        totpCode,
+        deviceUuid,
+        limit: 25,
+      });
+      if (res.success && Array.isArray(res.data)) {
+        setServerActivityLogs(res.data);
+      } else {
+        setActivityError(res.message || "Unable to load server account activity.");
+      }
+    } catch {
+      setActivityError("Network error while fetching account activity.");
+    } finally {
+      setLoadingActivity(false);
+    }
+  };
+
   const executeDeleteAccount = async (target: TotpAccount) => {
     const displayName = target.issuer ? `${target.issuer} (${target.name})` : target.name;
+
+    // Unbind this specific physical device on backend if this is a Sentinel email account
+    if (target.name && target.name.includes("@") && deviceUuid) {
+      unbindDevice({
+        email: target.name.trim().toLowerCase(),
+        deviceUuid,
+      }).catch(() => {});
+    }
 
     // Resilient account deletion matching by ID or name + secret fallback
     setAccounts((prev) => {
@@ -872,9 +1229,9 @@ export default function AuthenticatorScreen() {
 
     try {
       const log = await recordAuditLog({
-        eventType: "ACCOUNT_DELETED",
-        title: "Account Key Removed",
-        details: `Deleted TOTP credential for ${displayName}`,
+        eventType: "DEVICE_UNBOUND",
+        title: "Device Unbound & Key Removed",
+        details: `Unbound ${deviceLabel} and removed local TOTP credential for ${displayName}. Account MFA remains active.`,
         account: target.name,
       });
       setAuditLogs((prev) => [log, ...prev]);
@@ -882,8 +1239,8 @@ export default function AuthenticatorScreen() {
     }
 
     recordMobileTelemetry({
-      actionType: "REMOVE_KEY",
-      details: `User deleted enrolled 2FA key for ${displayName}`,
+      actionType: "DEVICE_UNBOUND",
+      details: `User unbound ${deviceLabel} and removed enrolled key for ${displayName}`,
       userEmail: target.name,
       severity: "WARN",
     });
@@ -922,10 +1279,10 @@ export default function AuthenticatorScreen() {
       }
     }
 
-    // Direct Base32 key fallback
+    // Direct Base32 key fallback: pass empty name so handleAddAccount can auto-resolve identity from backend
     const cleanSecret = normalizeBase32Secret(data);
     if (cleanSecret.length >= 8 && /^[A-Z2-7]+$/.test(cleanSecret)) {
-      handleAddAccount("Enrolled Account", cleanSecret, "Sentinel IAM");
+      handleAddAccount("", cleanSecret, "");
     } else {
       setShowScanner(false);
       Alert.alert("Invalid QR Code", "Scanned code does not contain a valid Base32 2FA secret.");
@@ -935,12 +1292,33 @@ export default function AuthenticatorScreen() {
   const progressPercent = Math.max(0, Math.min(100, (remainingSeconds / 30) * 100));
 
   const renderPasscodesTab = () => (
-    accounts.length > 0 ? (
+    visibleAccounts.length > 0 ? (
       <FlatList
-        data={accounts}
+        data={visibleAccounts}
         keyExtractor={(item, index) => item.id || `${item.name}-${item.secret}-${index}`}
         contentContainerStyle={styles.listContentWithDock}
         showsVerticalScrollIndicator={false}
+        ListHeaderComponent={
+          <>
+            {clockDriftSeconds > 15 && (
+              <View style={styles.driftWarningBanner}>
+                <Text style={styles.driftWarningText}>
+                  CLOCK DRIFT DETECTED ({clockDriftSeconds}s): TOTP codes may be rejected. Enable automatic network time in device settings.
+                </Text>
+              </View>
+            )}
+            {pendingChallenge && isChallengeMinimized && (
+              <TouchableOpacity
+                style={styles.minimizedChallengeBanner}
+                onPress={() => setIsChallengeMinimized(false)}
+              >
+                <Text style={styles.minimizedChallengeText}>
+                  PENDING SIGN-IN REQUEST FOR {pendingChallenge.email.toUpperCase()} — TAP TO REVIEW
+                </Text>
+              </TouchableOpacity>
+            )}
+          </>
+        }
         renderItem={({ item }) => {
           let code = "------";
           try {
@@ -967,6 +1345,13 @@ export default function AuthenticatorScreen() {
                   {item.issuer && (
                     <View style={styles.issuerBadge}>
                       <Text style={styles.issuerBadgeText}>{item.issuer.toUpperCase()}</Text>
+                    </View>
+                  )}
+                  {(item.status === "REVOKED" || item.status === "UNLINKED") && (
+                    <View style={styles.revokedBadge}>
+                      <Text style={styles.revokedBadgeText}>
+                        {item.status === "REVOKED" ? "DEVICE UNBOUND" : "MFA DISABLED"}
+                      </Text>
                     </View>
                   )}
                 </View>
@@ -998,14 +1383,27 @@ export default function AuthenticatorScreen() {
                 <Text style={styles.secretHintText} numberOfLines={1}>
                   KEY: {item.secret.slice(0, 4)}••••••••{item.secret.slice(-4)}
                 </Text>
-                <TouchableOpacity
-                  style={styles.cardDeleteBtn}
-                  onPress={(e) => handleInitiateDelete(item, e)}
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                  accessibilityLabel={`Remove ${item.name}`}
-                >
-                  <Text style={styles.cardDeleteBtnText}>REMOVE</Text>
-                </TouchableOpacity>
+                <View style={styles.cardActionsGroup}>
+                  <TouchableOpacity
+                    style={styles.cardActivityBtn}
+                    onPress={(e) => {
+                      e?.stopPropagation?.();
+                      handleOpenAccountActivity(item);
+                    }}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    accessibilityLabel={`Activity for ${item.name}`}
+                  >
+                    <Text style={styles.cardActivityBtnText}>ACTIVITY</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.cardDeleteBtn}
+                    onPress={(e) => handleInitiateDelete(item, e)}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    accessibilityLabel={`Remove ${item.name}`}
+                  >
+                    <Text style={styles.cardDeleteBtnText}>UNBIND</Text>
+                  </TouchableOpacity>
+                </View>
               </View>
             </TouchableOpacity>
           );
@@ -1213,7 +1611,14 @@ export default function AuthenticatorScreen() {
         <View style={styles.securityDetailRow}>
           <Text style={styles.securityDetailLabel}>Master Security PIN</Text>
           <Text style={[styles.securityDetailValue, { color: masterPin ? "#10b981" : "#f59e0b" }]}>
-            {masterPin ? "CONFIGURED" : "MANDATORY SETUP"}
+            {masterPin ? "CONFIGURED (HASHED)" : "MANDATORY SETUP"}
+          </Text>
+        </View>
+
+        <View style={styles.securityDetailRow}>
+          <Text style={styles.securityDetailLabel}>Device Identity</Text>
+          <Text style={[styles.securityDetailValue, { color: "#54f4fc" }]} numberOfLines={1}>
+            {deviceLabel} ({deviceUuid ? deviceUuid.slice(0, 12) : "INIT"})
           </Text>
         </View>
       </View>
@@ -1259,26 +1664,110 @@ export default function AuthenticatorScreen() {
             </Text>
           </TouchableOpacity>
         </View>
+
+        <View style={styles.policyDivider} />
+
+        <View style={styles.pinConfigRow}>
+          <View style={styles.switchInfo}>
+            <Text style={styles.switchTitle}>Push Alert &amp; Sound Channel</Text>
+            <Text style={styles.switchDesc}>
+              {notificationPermissionGranted
+                ? "Notifications enabled on mfa-alerts channel with default sound."
+                : "Tap Test Alert to grant permission and verify notification sound."}
+            </Text>
+          </View>
+          <TouchableOpacity
+            style={styles.pinChangeButton}
+            onPress={async () => {
+              try {
+                const perm = await Notifications.getPermissionsAsync();
+                let allowed = perm.status === "granted";
+                if (!allowed) {
+                  const req = await Notifications.requestPermissionsAsync();
+                  allowed = req.status === "granted";
+                }
+                setNotificationPermissionGranted(allowed);
+                if (!allowed) {
+                  Alert.alert("Permission Required", "Please allow notifications in device settings to hear MFA challenge alerts.");
+                  return;
+                }
+                Vibration.vibrate([0, 250, 150, 250]);
+                await Notifications.scheduleNotificationAsync({
+                  content: {
+                    title: "Sentinel Alert Sound Test",
+                    body: "Notifications and sound are active on mfa-alerts.",
+                    sound: "default",
+                  },
+                  trigger: Platform.OS === "android" ? { channelId: "mfa-alerts" } : null,
+                });
+              } catch {
+                Alert.alert("Notification Test", "Unable to trigger test notification on this device.");
+              }
+            }}
+          >
+            <Text style={styles.pinChangeButtonText}>TEST ALERT</Text>
+          </TouchableOpacity>
+        </View>
       </View>
 
-      {/* Security Audit & Login Logs */}
+      {/* Per-Account Server Activity Logs (Password changes, Logins, Device & IP) */}
+      <View style={styles.securitySectionCard}>
+        <View style={styles.auditHeaderRow}>
+          <Text style={styles.securitySectionTitle}>ACCOUNT ACTIVITY LOGS</Text>
+          <TouchableOpacity
+            style={styles.pinChangeButton}
+            onPress={() => loadPersonalLogsForAccount(activeSessionUser)}
+          >
+            <Text style={styles.pinChangeButtonText}>
+              {personalLogsLoading ? "LOADING..." : "REFRESH"}
+            </Text>
+          </TouchableOpacity>
+        </View>
+        <Text style={styles.securitySectionSubtitle}>
+          {activeSessionUser
+            ? `Server activity for ${activeSessionUser.email} — logins, password changes, device info, and IP addresses.`
+            : "Sign in to view your account activity logs."}
+        </Text>
+
+        {personalLogsError && (
+          <Text style={{ color: "#fb7185", fontSize: 11, marginBottom: 8 }}>{personalLogsError}</Text>
+        )}
+
+        {personalLogs.length > 0 ? (
+          <View style={styles.auditList}>
+            {personalLogs.slice(0, 20).map((log) => (
+              <View key={log.id} style={styles.auditItem}>
+                <View style={styles.auditTopRow}>
+                  <View style={styles.auditTypeBadge}>
+                    <Text style={styles.auditTypeBadgeText}>{log.actionType}</Text>
+                  </View>
+                  <Text style={styles.auditTimeText}>{log.createdAt}</Text>
+                </View>
+                <Text style={styles.auditItemDetails}>{log.details || log.actionType}</Text>
+                <Text style={styles.auditItemOrigin}>
+                  IP: {log.ipAddress || "N/A"} | Target: {log.targetResource || "N/A"}
+                </Text>
+                <Text style={styles.auditItemAccount}>
+                  Device: {log.userAgent || "Unknown device"}
+                </Text>
+              </View>
+            ))}
+          </View>
+        ) : (
+          <Text style={styles.emptyAuditText}>
+            {personalLogsLoading ? "Loading account activity..." : "No server activity records found for this account."}
+          </Text>
+        )}
+      </View>
+
+      {/* Security Audit & Login Logs (Immutable Local Trail) */}
       <View style={styles.securitySectionCard}>
         <View style={styles.auditHeaderRow}>
           <Text style={styles.securitySectionTitle}>SECURITY AUDIT & LOGIN LOGS</Text>
-          {auditLogs.length > 0 && (
-            <TouchableOpacity
-              style={styles.auditClearBtn}
-              onPress={async () => {
-                await clearAuditLogs();
-                setAuditLogs([]);
-              }}
-            >
-              <Text style={styles.auditClearBtnText}>CLEAR</Text>
-            </TouchableOpacity>
-          )}
+          <Text style={styles.immutableBadgeText}>IMMUTABLE</Text>
         </View>
         <Text style={styles.securitySectionSubtitle}>
-          Local audit timeline of login approvals, access rejections, and security state changes.
+          Encrypted local audit timeline of login approvals, device bindings, and security state changes. Tap ACTIVITY on any account card for full server logs.
         </Text>
 
         {auditLogs.length > 0 ? (
@@ -1349,8 +1838,8 @@ export default function AuthenticatorScreen() {
     </ScrollView>
   );
 
-  // Full-Screen Security Lock Gate
-  if (!isVaultUnlocked) {
+  // Full-Screen Security Lock Gate (only after an account is signed in)
+  if (!isVaultUnlocked && activeSessionUser) {
     if (isPinSetupMode || (!masterPin && (!hasBiometricHardware || !biometricEnrolled))) {
       return (
         <View style={styles.outerRoot}>
@@ -1438,6 +1927,14 @@ export default function AuthenticatorScreen() {
               Authentication required to access enterprise TOTP passcodes and verification tools.
             </Text>
 
+            {pendingChallenge && (
+              <View style={styles.lockChallengeNotice}>
+                <Text style={styles.lockChallengeNoticeText}>
+                  INCOMING SIGN-IN REQUEST FOR {pendingChallenge.email.toUpperCase()} — UNLOCK VAULT TO RESPOND
+                </Text>
+              </View>
+            )}
+
             {hasBiometricHardware && biometricEnrolled && (
               <TouchableOpacity style={styles.primaryUnlockButton} onPress={handleUnlockApp}>
                 <Text style={styles.primaryUnlockButtonText}>
@@ -1476,6 +1973,22 @@ export default function AuthenticatorScreen() {
                 <TouchableOpacity style={styles.primaryUnlockButton} onPress={handleUnlockWithPin}>
                   <Text style={styles.primaryUnlockButtonText}>UNLOCK WITH PIN</Text>
                 </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[styles.portalHelperButton, { marginTop: 8 }]}
+                  onPress={async () => {
+                    await clearMasterPin().catch(() => {});
+                    setMasterPin(null);
+                    setPinLockoutUntil(0);
+                    setEnteredPin("");
+                    setPinErrorMessage(null);
+                    setIsPinSetupMode(true);
+                    setIsVaultUnlocked(false);
+                    await handleSignOutActive();
+                  }}
+                >
+                  <Text style={styles.portalHelperButtonText}>RESET PIN &amp; SIGN IN AGAIN</Text>
+                </TouchableOpacity>
               </View>
             )}
 
@@ -1510,7 +2023,25 @@ export default function AuthenticatorScreen() {
             <Text style={styles.headerTitle}>Authenticator</Text>
           </View>
 
-          {requireBiometrics && hasBiometricHardware && (
+          <TouchableOpacity
+            style={[styles.quickLockIconBtn, { marginRight: 6 }]}
+            onPress={handleToggleTheme}
+          >
+            <Text style={styles.quickLockIconText}>
+              {themeMode === "dark" ? "LIGHT" : "DARK"}
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.quickLockIconBtn, { marginRight: 6 }]}
+            onPress={() => setShowAccountSwitcherModal(true)}
+          >
+            <Text style={styles.quickLockIconText}>
+              {activeSessionUser ? activeSessionUser.email.split("@")[0].toUpperCase().slice(0, 10) : "SIGN IN"}
+            </Text>
+          </TouchableOpacity>
+
+          {((requireBiometrics && hasBiometricHardware) || Boolean(masterPin)) && (
             <TouchableOpacity style={styles.quickLockIconBtn} onPress={handleLockApp}>
               <Text style={styles.quickLockIconText}>LOCK</Text>
             </TouchableOpacity>
@@ -1627,13 +2158,13 @@ export default function AuthenticatorScreen() {
         </Modal>
       )}
 
-      {/* In-App Push Authorization Modal (Mounted only when active) */}
-      {pendingChallenge !== null && (
+      {/* In-App Push Authorization Modal (Gate-aware: waits for vault unlock; Back minimizes instead of denying) */}
+      {isVaultUnlocked && pendingChallenge !== null && !isChallengeMinimized && (
         <Modal
           visible={true}
           animationType="fade"
           transparent={true}
-          onRequestClose={() => handleRespondChallenge("DENY")}
+          onRequestClose={() => setIsChallengeMinimized(true)}
         >
           <View style={styles.pushModalOverlay}>
             <View style={styles.pushModalCard}>
@@ -1680,31 +2211,30 @@ export default function AuthenticatorScreen() {
               </View>
 
               <Text style={styles.pushPromptText}>
-                Select the number displayed on your browser screen to approve access (biometrics required):
+                Approve this sign-in request? (Biometrics required to confirm YES)
               </Text>
 
               <View style={styles.numberOptionsRow}>
-                {pendingChallenge.options.map((opt) => (
-                  <TouchableOpacity
-                    key={opt}
-                    disabled={respondingChallenge}
-                    style={styles.numberOptionButton}
-                    onPress={() => handleRespondChallenge("APPROVE", opt)}
-                  >
-                    <Text style={styles.numberOptionText}>{opt}</Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
+                <TouchableOpacity
+                  disabled={respondingChallenge}
+                  style={[styles.numberOptionButton, { flex: 1, backgroundColor: "rgba(16, 185, 129, 0.16)", borderColor: "#10b981" }]}
+                  onPress={() => handleRespondChallenge("APPROVE", "YES")}
+                >
+                  <Text style={[styles.numberOptionText, { fontSize: 15, color: "#34d399" }]}>
+                    {respondingChallenge ? "..." : "YES, APPROVE"}
+                  </Text>
+                </TouchableOpacity>
 
-              <TouchableOpacity
-                disabled={respondingChallenge}
-                style={styles.denyButton}
-                onPress={() => handleRespondChallenge("DENY")}
-              >
-                <Text style={styles.denyButtonText}>
-                  {respondingChallenge ? "PROCESSING..." : "DENY REQUEST"}
-                </Text>
-              </TouchableOpacity>
+                <TouchableOpacity
+                  disabled={respondingChallenge}
+                  style={[styles.numberOptionButton, { flex: 1, backgroundColor: "rgba(244, 63, 94, 0.16)", borderColor: "#f43f5e" }]}
+                  onPress={() => handleRespondChallenge("DENY")}
+                >
+                  <Text style={[styles.numberOptionText, { fontSize: 15, color: "#fb7185" }]}>
+                    {respondingChallenge ? "..." : "NO, DENY"}
+                  </Text>
+                </TouchableOpacity>
+              </View>
             </View>
           </View>
         </Modal>
@@ -1742,7 +2272,7 @@ export default function AuthenticatorScreen() {
               </View>
 
               <Text style={styles.deleteWarningNotice}>
-                Are you sure you want to remove this account? This will permanently delete the TOTP secret key from your vault. You will no longer be able to generate authentication codes for this account.
+                Are you sure you want to unbind this device from {accountToDelete.name}? This removes the TOTP secret from this phone and revokes this device's push binding on Sentinel. Your account MFA remains active via other paired devices, TOTP, or emergency recovery codes.
               </Text>
 
               <View style={styles.deleteModalActionsRow}>
@@ -1759,10 +2289,253 @@ export default function AuthenticatorScreen() {
                   onPress={() => executeDeleteAccount(accountToDelete)}
                   activeOpacity={0.8}
                 >
-                  <Text style={styles.deleteModalConfirmText}>REMOVE KEY</Text>
+                  <Text style={styles.deleteModalConfirmText}>UNBIND DEVICE</Text>
                 </TouchableOpacity>
               </View>
             </View>
+          </View>
+        </Modal>
+      )}
+
+      {/* Server-Synced Per-Account Security Activity Modal */}
+      {activityAccount !== null && (
+        <Modal
+          visible={true}
+          animationType="slide"
+          transparent={true}
+          onRequestClose={() => setActivityAccount(null)}
+        >
+          <View style={styles.deleteModalOverlay}>
+            <View style={styles.activityModalCard}>
+              <View style={styles.auditHeaderRow}>
+                <Text style={styles.securitySectionTitle}>ACCOUNT SECURITY ACTIVITY</Text>
+                <TouchableOpacity onPress={() => setActivityAccount(null)}>
+                  <Text style={styles.scannerCloseButtonText}>CLOSE</Text>
+                </TouchableOpacity>
+              </View>
+              <Text style={styles.activityAccountLabel}>{activityAccount.name}</Text>
+
+              {loadingActivity ? (
+                <Text style={styles.emptyAuditText}>Syncing server audit trail...</Text>
+              ) : activityError ? (
+                <View style={styles.validationErrorBox}>
+                  <Text style={styles.validationErrorText}>{activityError}</Text>
+                </View>
+              ) : serverActivityLogs.length === 0 ? (
+                <Text style={styles.emptyAuditText}>No server activity recorded for this account.</Text>
+              ) : (
+                <ScrollView style={styles.activityScrollList} showsVerticalScrollIndicator={false}>
+                  {serverActivityLogs.map((item) => (
+                    <View key={item.id} style={styles.auditItem}>
+                      <View style={styles.auditTopRow}>
+                        <View style={styles.auditTypeBadge}>
+                          <Text style={styles.auditTypeBadgeText}>
+                            {item.actionType.replace(/_/g, " ")}
+                          </Text>
+                        </View>
+                        <Text style={styles.auditTimeText}>{item.createdAt}</Text>
+                      </View>
+                      <Text style={styles.auditItemDetails}>{item.details}</Text>
+                      {item.targetResource ? (
+                        <Text style={styles.auditItemOrigin}>TARGET: {item.targetResource}</Text>
+                      ) : null}
+                      {item.ipAddress ? (
+                        <Text style={styles.auditItemAccount}>IP: {item.ipAddress}</Text>
+                      ) : null}
+                    </View>
+                  ))}
+                </ScrollView>
+              )}
+            </View>
+          </View>
+        </Modal>
+      )}
+
+      {/* Account Switcher & Easy Add Account Modal */}
+      {showAccountSwitcherModal && (
+        <Modal
+          visible={true}
+          animationType="fade"
+          transparent={true}
+          onRequestClose={() => setShowAccountSwitcherModal(false)}
+        >
+          <View style={styles.pushModalOverlay}>
+            <View style={styles.pushModalCard}>
+              <View style={styles.pushHeaderRow}>
+                <View style={styles.pushStatusDot} />
+                <Text style={styles.pushModalTitle}>ACCOUNT SWITCHER</Text>
+              </View>
+              <Text style={styles.pushPromptText}>
+                Switch active Sentinel account or sign in another account on this device.
+              </Text>
+
+              <ScrollView style={{ maxHeight: 240, marginBottom: 14 }}>
+                {signedInAccounts.map((acc) => {
+                  const isActive = activeSessionUser?.email.toLowerCase() === acc.email.toLowerCase();
+                  return (
+                    <TouchableOpacity
+                      key={acc.email}
+                      onPress={() => handleSwitchAccount(acc.email)}
+                      style={{
+                        padding: 12,
+                        borderRadius: 10,
+                        borderWidth: 1,
+                        borderColor: isActive ? themeColors.accent : themeColors.borderSubtle,
+                        backgroundColor: isActive ? themeColors.accentSoft : themeColors.bgElevated,
+                        marginBottom: 8,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                      }}
+                    >
+                      <View style={{ flex: 1, paddingRight: 8 }}>
+                        <Text style={{ color: themeColors.textPrimary, fontWeight: "700", fontSize: 13 }}>
+                          {acc.fullName || acc.email}
+                        </Text>
+                        <Text style={{ color: themeColors.textMuted, fontSize: 11 }}>{acc.email}</Text>
+                      </View>
+                      <Text style={{ color: isActive ? themeColors.accent : themeColors.textMuted, fontSize: 10, fontWeight: "800" }}>
+                        {isActive ? "ACTIVE" : "SWITCH"}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+
+              <TouchableOpacity
+                style={[styles.primaryUnlockButton, { marginBottom: 8 }]}
+                onPress={() => {
+                  setShowAccountSwitcherModal(false);
+                  setLoginError(null);
+                  setShowAccountLoginModal(true);
+                }}
+              >
+                <Text style={styles.primaryUnlockButtonText}>+ ADD ACCOUNT</Text>
+              </TouchableOpacity>
+
+              {activeSessionUser && (
+                <TouchableOpacity
+                  style={[styles.denyButton, { marginBottom: 8 }]}
+                  onPress={handleSignOutActive}
+                >
+                  <Text style={styles.denyButtonText}>SIGN OUT ({activeSessionUser.email})</Text>
+                </TouchableOpacity>
+              )}
+
+              <TouchableOpacity
+                style={styles.portalHelperButton}
+                onPress={() => setShowAccountSwitcherModal(false)}
+              >
+                <Text style={styles.portalHelperButtonText}>CLOSE</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </Modal>
+      )}
+
+      {/* Per-Account Mobile Sign-In Gate / Easy Add Account Modal */}
+      {isStartupComplete && (!activeSessionUser || showAccountLoginModal) && (
+        <Modal
+          visible={true}
+          animationType="fade"
+          transparent={true}
+          onRequestClose={() => {
+            if (activeSessionUser) setShowAccountLoginModal(false);
+          }}
+        >
+          <View style={styles.pushModalOverlay}>
+            <KeyboardAvoidingView
+              behavior={Platform.OS === "ios" ? "padding" : "height"}
+              style={{ flex: 1, width: "100%" }}
+            >
+              <ScrollView
+                contentContainerStyle={{
+                  flexGrow: 1,
+                  justifyContent: "center",
+                  alignItems: "center",
+                  paddingVertical: 16,
+                }}
+                keyboardShouldPersistTaps="handled"
+                showsVerticalScrollIndicator={false}
+              >
+                <View style={styles.pushModalCard}>
+                  <View style={styles.pushHeaderRow}>
+                    <View style={styles.pushStatusDot} />
+                    <Text style={styles.pushModalTitle}>
+                      {activeSessionUser ? "ADD SENTINEL ACCOUNT" : "SIGN IN TO SENTINEL"}
+                    </Text>
+                  </View>
+                  <Text style={styles.pushPromptText}>
+                    Sign in with your Sentinel Web account. New users must register on the Web Portal first.
+                  </Text>
+
+                  {loginError && (
+                    <View style={styles.pinErrorBanner}>
+                      <Text style={styles.pinErrorBannerText}>{loginError}</Text>
+                    </View>
+                  )}
+
+                  <TextInput
+                    style={[styles.pinInputField, { marginBottom: 10, textAlign: "left", letterSpacing: 0 }]}
+                    placeholder="Email address"
+                    placeholderTextColor={themeColors.textMuted}
+                    autoCapitalize="none"
+                    keyboardType="email-address"
+                    value={loginEmail}
+                    onChangeText={setLoginEmail}
+                  />
+
+                  <TextInput
+                    style={[styles.pinInputField, { marginBottom: 12, textAlign: "left", letterSpacing: 0 }]}
+                    placeholder="Password"
+                    placeholderTextColor={themeColors.textMuted}
+                    secureTextEntry={true}
+                    value={loginPassword}
+                    onChangeText={setLoginPassword}
+                  />
+
+                  {/* Preset 5-Challenge Image-Selection Captcha */}
+                  <ImageCaptcha
+                    verified={mobileCaptchaVerified}
+                    onVerifyChange={(next) => {
+                      setMobileCaptchaVerified(next);
+                      if (next) setLoginError(null);
+                    }}
+                    challengeIndex={captchaIndex}
+                    onCycleChallenge={() =>
+                      setCaptchaIndex((prev) => (prev + 1) % IMAGE_CAPTCHA_POOL_LENGTH)
+                    }
+                    themeColors={themeColors}
+                  />
+
+                  <TouchableOpacity
+                    disabled={loginLoading}
+                    style={[styles.primaryUnlockButton, { marginBottom: 8 }]}
+                    onPress={handleMobileSignIn}
+                  >
+                    <Text style={styles.primaryUnlockButtonText}>
+                      {loginLoading ? "SIGNING IN..." : "SIGN IN"}
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[styles.portalHelperButton, { marginBottom: 8 }]}
+                    onPress={() => Linking.openURL(`${WEB_PORTAL_URL}/register`)}
+                  >
+                    <Text style={styles.portalHelperButtonText}>REGISTER ON WEB PORTAL</Text>
+                  </TouchableOpacity>
+
+                  {activeSessionUser && (
+                    <TouchableOpacity
+                      style={styles.portalHelperButton}
+                      onPress={() => setShowAccountLoginModal(false)}
+                    >
+                      <Text style={styles.portalHelperButtonText}>CANCEL</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              </ScrollView>
+            </KeyboardAvoidingView>
           </View>
         </Modal>
       )}
@@ -1771,10 +2544,10 @@ export default function AuthenticatorScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (colors: ThemeColors) => StyleSheet.create({
   outerRoot: {
     flex: 1,
-    backgroundColor: "#03060c",
+    backgroundColor: colors.bgPage,
     alignItems: "center",
     width: "100%",
   },
@@ -1787,16 +2560,16 @@ const styles = StyleSheet.create({
   },
   bottomDock: {
     flexDirection: "row",
-    backgroundColor: "rgba(7, 12, 22, 0.95)",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.3)",
+    borderColor: colors.borderAccent,
     borderRadius: 30,
     padding: 4,
     width: "100%",
     maxWidth: 420,
     shadowColor: "#000",
     shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.45,
+    shadowOpacity: colors.mode === "dark" ? 0.45 : 0.14,
     shadowRadius: 10,
     elevation: 8,
   },
@@ -1808,16 +2581,16 @@ const styles = StyleSheet.create({
     borderRadius: 24,
   },
   dockTabActive: {
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
   },
   dockTabText: {
     fontSize: 10.5,
     fontWeight: "700",
-    color: "#94a3b8",
+    color: colors.textMuted,
     letterSpacing: 0.6,
   },
   dockTabTextActive: {
-    color: "#050811",
+    color: colors.accentFg,
     fontWeight: "800",
   },
   listContentWithDock: {
@@ -1827,29 +2600,29 @@ const styles = StyleSheet.create({
     paddingBottom: 90,
   },
   accountCardCopied: {
-    borderColor: "#54f4fc",
-    backgroundColor: "rgba(84, 244, 252, 0.08)",
+    borderColor: colors.accent,
+    backgroundColor: colors.accentSoft,
   },
   copyPill: {
-    backgroundColor: "rgba(15, 23, 42, 0.8)",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.25)",
+    borderColor: colors.borderAccent,
     paddingHorizontal: 8,
     paddingVertical: 4,
     borderRadius: 4,
   },
   copyPillActive: {
-    backgroundColor: "#54f4fc",
-    borderColor: "#54f4fc",
+    backgroundColor: colors.accent,
+    borderColor: colors.accent,
   },
   copyPillText: {
     fontSize: 9,
     fontWeight: "700",
-    color: "#54f4fc",
+    color: colors.accent,
     letterSpacing: 0.6,
   },
   copyPillTextActive: {
-    color: "#050811",
+    color: colors.accentFg,
     fontWeight: "800",
   },
   cardProgressRow: {
@@ -1862,20 +2635,20 @@ const styles = StyleSheet.create({
   cardProgressTrack: {
     flex: 1,
     height: 3,
-    backgroundColor: "rgba(255, 255, 255, 0.1)",
+    backgroundColor: colors.borderSubtle,
     borderRadius: 1.5,
     overflow: "hidden",
   },
   cardProgressBar: {
     height: "100%",
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
     borderRadius: 1.5,
   },
   cardSecondsText: {
     fontSize: 9.5,
     fontFamily: "monospace",
     fontWeight: "700",
-    color: "#94a3b8",
+    color: colors.textMuted,
     width: 24,
     textAlign: "right",
   },
@@ -1886,7 +2659,7 @@ const styles = StyleSheet.create({
     marginTop: 4,
     paddingTop: 6,
     borderTopWidth: 1,
-    borderTopColor: "rgba(255, 255, 255, 0.05)",
+    borderTopColor: colors.bgElevated,
   },
   cardDeleteBtn: {
     paddingHorizontal: 6,
@@ -1895,14 +2668,14 @@ const styles = StyleSheet.create({
   cardDeleteBtnText: {
     fontSize: 9,
     fontWeight: "700",
-    color: "#f43f5e",
+    color: colors.danger,
     letterSpacing: 0.5,
   },
   lockGateContainer: {
     flex: 1,
     width: "100%",
     maxWidth: 480,
-    backgroundColor: "#050811",
+    backgroundColor: colors.bgPage,
     justifyContent: "center",
     alignItems: "center",
     paddingHorizontal: 24,
@@ -1917,16 +2690,16 @@ const styles = StyleSheet.create({
     height: 68,
     borderRadius: 14,
     borderWidth: 1.5,
-    borderColor: "rgba(84, 244, 252, 0.4)",
+    borderColor: colors.borderAccent,
     marginBottom: 16,
   },
   lockBadge: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    backgroundColor: "rgba(15, 23, 42, 0.8)",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.25)",
+    borderColor: colors.borderAccent,
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 4,
@@ -1936,31 +2709,31 @@ const styles = StyleSheet.create({
     width: 6,
     height: 6,
     borderRadius: 3,
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
   },
   lockBadgeText: {
     fontSize: 9.5,
     fontWeight: "800",
-    color: "#54f4fc",
+    color: colors.accent,
     letterSpacing: 1.2,
   },
   lockTitle: {
     fontSize: 22,
     fontWeight: "800",
-    color: "#ffffff",
+    color: colors.textPrimary,
     letterSpacing: -0.4,
     marginBottom: 8,
     textAlign: "center",
   },
   lockSubtitle: {
     fontSize: 12.5,
-    color: "#94a3b8",
+    color: colors.textMuted,
     textAlign: "center",
     lineHeight: 18,
     marginBottom: 24,
   },
   primaryUnlockButton: {
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
     width: "100%",
     paddingVertical: 14,
     borderRadius: 8,
@@ -1969,14 +2742,14 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   primaryUnlockButtonText: {
-    color: "#050811",
+    color: colors.accentFg,
     fontSize: 12,
     fontWeight: "800",
     letterSpacing: 1,
   },
   portalHelperButton: {
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.3)",
+    borderColor: colors.borderAccent,
     width: "100%",
     paddingVertical: 12,
     borderRadius: 8,
@@ -1984,7 +2757,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   portalHelperButtonText: {
-    color: "#cbd5e1",
+    color: colors.textSecondary,
     fontSize: 11,
     fontWeight: "700",
     letterSpacing: 0.8,
@@ -2000,9 +2773,9 @@ const styles = StyleSheet.create({
     marginBottom: 2,
   },
   quickLockIconBtn: {
-    backgroundColor: "rgba(15, 23, 42, 0.8)",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
-    borderColor: "rgba(244, 63, 94, 0.4)",
+    borderColor: colors.dangerBorder,
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 6,
@@ -2010,7 +2783,7 @@ const styles = StyleSheet.create({
   quickLockIconText: {
     fontSize: 10,
     fontWeight: "800",
-    color: "#fb7185",
+    color: colors.danger,
     letterSpacing: 0.8,
   },
   webTabContainer: {
@@ -2033,9 +2806,9 @@ const styles = StyleSheet.create({
     width: "100%",
   },
   welcomeCard: {
-    backgroundColor: "rgba(15, 23, 42, 0.85)",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.25)",
+    borderColor: colors.borderAccent,
     borderRadius: 10,
     padding: 20,
     alignItems: "center",
@@ -2045,7 +2818,7 @@ const styles = StyleSheet.create({
   welcomeIconShield: {
     width: 32,
     height: 4,
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
     borderRadius: 2,
     marginBottom: 14,
   },
@@ -2053,13 +2826,13 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: "800",
     letterSpacing: 1.5,
-    color: "#ffffff",
+    color: colors.textPrimary,
     marginBottom: 8,
     textAlign: "center",
   },
   welcomeDescription: {
     fontSize: 12,
-    color: "#94a3b8",
+    color: colors.textMuted,
     textAlign: "center",
     lineHeight: 18,
     marginBottom: 20,
@@ -2069,36 +2842,36 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   welcomePrimaryBtn: {
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
     paddingVertical: 12,
     borderRadius: 6,
     alignItems: "center",
     justifyContent: "center",
   },
   welcomePrimaryBtnText: {
-    color: "#050811",
+    color: colors.accentFg,
     fontSize: 11,
     fontWeight: "800",
     letterSpacing: 0.8,
   },
   welcomePortalBtn: {
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.3)",
+    borderColor: colors.borderAccent,
     paddingVertical: 11,
     borderRadius: 6,
     alignItems: "center",
     justifyContent: "center",
   },
   welcomePortalBtnText: {
-    color: "#cbd5e1",
+    color: colors.textSecondary,
     fontSize: 11,
     fontWeight: "700",
     letterSpacing: 0.6,
   },
   instructionCard: {
-    backgroundColor: "rgba(7, 12, 22, 0.7)",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.08)",
+    borderColor: colors.borderSubtle,
     borderRadius: 8,
     padding: 16,
     width: "100%",
@@ -2106,20 +2879,20 @@ const styles = StyleSheet.create({
   instructionHeading: {
     fontSize: 10.5,
     fontWeight: "800",
-    color: "#54f4fc",
+    color: colors.accent,
     letterSpacing: 1,
     marginBottom: 10,
   },
   instructionStep: {
     fontSize: 11.5,
-    color: "#94a3b8",
+    color: colors.textMuted,
     lineHeight: 18,
     marginBottom: 6,
   },
   resourceButton: {
-    backgroundColor: "rgba(5, 8, 17, 0.8)",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.25)",
+    borderColor: colors.borderAccent,
     paddingVertical: 12,
     borderRadius: 6,
     alignItems: "center",
@@ -2127,17 +2900,17 @@ const styles = StyleSheet.create({
     marginTop: 6,
   },
   resourceButtonText: {
-    color: "#54f4fc",
+    color: colors.accent,
     fontSize: 11,
     fontWeight: "800",
     letterSpacing: 0.8,
   },
   navBar: {
     flexDirection: "row",
-    backgroundColor: "rgba(15, 23, 42, 0.95)",
+    backgroundColor: colors.bgCard,
     borderRadius: 8,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.2)",
+    borderColor: colors.borderAccent,
     padding: 3,
     marginTop: 10,
     gap: 4,
@@ -2150,16 +2923,16 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   navTabActive: {
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
   },
   navTabText: {
     fontSize: 10,
     fontWeight: "700",
-    color: "#94a3b8",
+    color: colors.textMuted,
     letterSpacing: 0.6,
   },
   navTabTextActive: {
-    color: "#050811",
+    color: colors.accentFg,
     fontWeight: "800",
   },
   tabContentFlex: {
@@ -2175,22 +2948,22 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   emptyActionButton: {
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
     paddingHorizontal: 16,
     paddingVertical: 10,
     borderRadius: 6,
     marginTop: 14,
   },
   emptyActionButtonText: {
-    color: "#000000",
+    color: colors.accentFg,
     fontSize: 11,
     fontWeight: "800",
     letterSpacing: 0.8,
   },
   securitySectionCard: {
-    backgroundColor: "rgba(15, 23, 42, 0.85)",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.25)",
+    borderColor: colors.borderAccent,
     borderRadius: 8,
     padding: 14,
     marginBottom: 14,
@@ -2198,13 +2971,13 @@ const styles = StyleSheet.create({
   securitySectionTitle: {
     fontSize: 11,
     fontWeight: "800",
-    color: "#54f4fc",
+    color: colors.accent,
     letterSpacing: 1,
     marginBottom: 6,
   },
   securitySectionSubtitle: {
     fontSize: 10.5,
-    color: "#94a3b8",
+    color: colors.textMuted,
     marginBottom: 12,
     lineHeight: 15,
   },
@@ -2214,11 +2987,11 @@ const styles = StyleSheet.create({
     alignItems: "center",
     paddingVertical: 8,
     borderBottomWidth: 1,
-    borderBottomColor: "rgba(255, 255, 255, 0.05)",
+    borderBottomColor: colors.bgElevated,
   },
   securityDetailLabel: {
     fontSize: 11,
-    color: "#cbd5e1",
+    color: colors.textSecondary,
     fontWeight: "500",
   },
   securityDetailValue: {
@@ -2231,9 +3004,9 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    backgroundColor: "rgba(5, 8, 17, 0.8)",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.2)",
+    borderColor: colors.borderAccent,
     borderRadius: 6,
     padding: 12,
     marginTop: 6,
@@ -2245,12 +3018,12 @@ const styles = StyleSheet.create({
   switchTitle: {
     fontSize: 11.5,
     fontWeight: "700",
-    color: "#ffffff",
+    color: colors.textPrimary,
     marginBottom: 2,
   },
   switchDesc: {
     fontSize: 9.5,
-    color: "#94a3b8",
+    color: colors.textMuted,
     lineHeight: 14,
   },
   switchPill: {
@@ -2259,20 +3032,20 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     borderRadius: 4,
     borderWidth: 1,
-    borderColor: "#64748b",
+    borderColor: colors.textMuted,
   },
   switchPillActive: {
-    backgroundColor: "rgba(16, 185, 129, 0.2)",
-    borderColor: "#10b981",
+    backgroundColor: colors.successSoft,
+    borderColor: colors.success,
   },
   switchPillText: {
     fontSize: 9,
     fontWeight: "800",
-    color: "#94a3b8",
+    color: colors.textMuted,
     letterSpacing: 0.8,
   },
   switchPillTextActive: {
-    color: "#10b981",
+    color: colors.success,
   },
   container: {
     flex: 1,
@@ -2280,7 +3053,7 @@ const styles = StyleSheet.create({
     maxWidth: 480,
     paddingHorizontal: 16,
     paddingTop: 12,
-    backgroundColor: "#050811",
+    backgroundColor: colors.bgPage,
     position: "relative",
     overflow: "hidden",
   },
@@ -2288,7 +3061,7 @@ const styles = StyleSheet.create({
     marginBottom: 12,
     paddingBottom: 12,
     borderBottomWidth: 1,
-    borderBottomColor: "rgba(84, 244, 252, 0.15)",
+    borderBottomColor: colors.borderSubtle,
   },
   headerLeft: {
     flexDirection: "row",
@@ -2300,7 +3073,7 @@ const styles = StyleSheet.create({
     height: 46,
     borderRadius: 8,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.35)",
+    borderColor: colors.borderAccent,
     marginTop: 2,
   },
   headerTextGroup: {
@@ -2316,23 +3089,23 @@ const styles = StyleSheet.create({
     width: 6,
     height: 6,
     borderRadius: 3,
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
   },
   brandBadge: {
     fontSize: 10,
     fontWeight: "700",
     letterSpacing: 1.5,
-    color: "#54f4fc",
+    color: colors.accent,
   },
   headerTitle: {
     fontSize: 20,
     fontWeight: "800",
-    color: "#ffffff",
+    color: colors.textPrimary,
     letterSpacing: -0.3,
   },
   headerSubtitle: {
     fontSize: 11,
-    color: "#94a3b8",
+    color: colors.textMuted,
     fontWeight: "500",
     marginTop: 1,
   },
@@ -2345,9 +3118,9 @@ const styles = StyleSheet.create({
   statusPill: {
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: "rgba(15, 23, 42, 0.8)",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.2)",
+    borderColor: colors.borderAccent,
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 4,
@@ -2359,33 +3132,33 @@ const styles = StyleSheet.create({
     borderRadius: 2.5,
   },
   dotCyan: {
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
   },
   dotGreen: {
-    backgroundColor: "#10b981",
+    backgroundColor: colors.success,
   },
   dotSlate: {
-    backgroundColor: "#64748b",
+    backgroundColor: colors.textMuted,
   },
   statusPillText: {
     fontSize: 8.5,
     fontWeight: "700",
-    color: "#cbd5e1",
+    color: colors.textSecondary,
     letterSpacing: 0.6,
     fontFamily: "monospace",
   },
   vaultLockedCard: {
-    backgroundColor: "rgba(15, 23, 42, 0.85)",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
-    borderColor: "rgba(245, 158, 11, 0.4)",
+    borderColor: colors.warningBorder,
     borderRadius: 8,
     padding: 10,
     marginBottom: 12,
   },
   vaultUnlockedCard: {
-    backgroundColor: "rgba(15, 23, 42, 0.85)",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
-    borderColor: "rgba(16, 185, 129, 0.35)",
+    borderColor: colors.successBorder,
     borderRadius: 8,
     padding: 10,
     marginBottom: 12,
@@ -2403,21 +3176,21 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: "800",
     letterSpacing: 1,
-    color: "#f59e0b",
+    color: colors.warning,
   },
   vaultUnlockedTitle: {
     fontSize: 10,
     fontWeight: "800",
     letterSpacing: 1,
-    color: "#10b981",
+    color: colors.success,
   },
   vaultCardSubtitle: {
     fontSize: 9.5,
-    color: "#94a3b8",
+    color: colors.textMuted,
     marginTop: 2,
   },
   vaultUnlockButton: {
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 4,
@@ -2436,7 +3209,7 @@ const styles = StyleSheet.create({
     borderRadius: 4,
   },
   vaultLockButtonText: {
-    color: "#94a3b8",
+    color: colors.textMuted,
     fontSize: 9.5,
     fontWeight: "700",
     letterSpacing: 0.6,
@@ -2450,22 +3223,22 @@ const styles = StyleSheet.create({
     marginTop: 8,
     paddingTop: 8,
     borderTopWidth: 1,
-    borderTopColor: "rgba(255, 255, 255, 0.08)",
+    borderTopColor: colors.borderSubtle,
   },
   biometricToggleText: {
     fontSize: 9.5,
-    color: "#64748b",
+    color: colors.textMuted,
     flexShrink: 1,
     marginRight: 6,
   },
   biometricToggleAction: {
     fontSize: 9.5,
     fontWeight: "700",
-    color: "#54f4fc",
+    color: colors.accent,
     letterSpacing: 0.5,
   },
   timerCard: {
-    backgroundColor: "#070c16",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
     borderColor: "rgba(84, 244, 252, 0.18)",
     borderRadius: 8,
@@ -2482,27 +3255,27 @@ const styles = StyleSheet.create({
     fontSize: 9.5,
     fontWeight: "700",
     letterSpacing: 1,
-    color: "#94a3b8",
+    color: colors.textMuted,
   },
   timerCountdown: {
     fontSize: 11,
     fontWeight: "700",
-    color: "#54f4fc",
+    color: colors.accent,
     fontFamily: "monospace",
   },
   progressTrack: {
     height: 4,
-    backgroundColor: "#0f172a",
+    backgroundColor: colors.bgElevated,
     borderRadius: 2,
     overflow: "hidden",
   },
   progressBar: {
     height: "100%",
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
     borderRadius: 2,
   },
   enrollmentCard: {
-    backgroundColor: "#070c16",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
     borderColor: "rgba(84, 244, 252, 0.18)",
     borderRadius: 8,
@@ -2521,16 +3294,16 @@ const styles = StyleSheet.create({
     fontSize: 10.5,
     fontWeight: "700",
     letterSpacing: 1.2,
-    color: "#54f4fc",
+    color: colors.accent,
     flexShrink: 1,
   },
   segmentContainer: {
     flexDirection: "row",
-    backgroundColor: "#0f172a",
+    backgroundColor: colors.bgElevated,
     borderRadius: 6,
     padding: 2,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.2)",
+    borderColor: colors.borderAccent,
   },
   segmentTab: {
     paddingHorizontal: 10,
@@ -2538,25 +3311,25 @@ const styles = StyleSheet.create({
     borderRadius: 4,
   },
   segmentTabActive: {
-    backgroundColor: "rgba(84, 244, 252, 0.2)",
+    backgroundColor: colors.borderAccent,
   },
   segmentTabText: {
     fontSize: 9,
     fontWeight: "700",
-    color: "#64748b",
+    color: colors.textMuted,
     letterSpacing: 0.5,
   },
   segmentTabTextActive: {
-    color: "#54f4fc",
+    color: colors.accent,
   },
   modeDescriptionText: {
     fontSize: 10.5,
-    color: "#94a3b8",
+    color: colors.textMuted,
     lineHeight: 15,
     marginBottom: 10,
   },
   primaryScanButton: {
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
     paddingVertical: 10,
     borderRadius: 6,
     alignItems: "center",
@@ -2571,16 +3344,16 @@ const styles = StyleSheet.create({
   inputField: {
     backgroundColor: "#0b1120",
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.2)",
+    borderColor: colors.borderAccent,
     borderRadius: 6,
     paddingHorizontal: 10,
     paddingVertical: 8,
     fontSize: 12,
-    color: "#ffffff",
+    color: colors.textPrimary,
     marginBottom: 8,
   },
   inputFieldError: {
-    borderColor: "#ef4444",
+    borderColor: colors.danger,
   },
   validationErrorBox: {
     backgroundColor: "rgba(239, 68, 68, 0.1)",
@@ -2606,7 +3379,7 @@ const styles = StyleSheet.create({
   },
   resolvingText: {
     fontSize: 10,
-    color: "#54f4fc",
+    color: colors.accent,
   },
   resolvedIdentityBox: {
     backgroundColor: "rgba(16, 185, 129, 0.1)",
@@ -2619,20 +3392,20 @@ const styles = StyleSheet.create({
   },
   resolvedIdentityText: {
     fontSize: 10,
-    color: "#34d399",
+    color: colors.success,
     fontWeight: "600",
   },
   addKeyButton: {
     backgroundColor: "transparent",
     borderWidth: 1,
-    borderColor: "#54f4fc",
+    borderColor: colors.accent,
     paddingVertical: 10,
     borderRadius: 6,
     alignItems: "center",
     justifyContent: "center",
   },
   addKeyButtonText: {
-    color: "#54f4fc",
+    color: colors.accent,
     fontWeight: "800",
     fontSize: 11,
     letterSpacing: 1,
@@ -2647,7 +3420,7 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: "700",
     letterSpacing: 1.1,
-    color: "#94a3b8",
+    color: colors.textMuted,
   },
   counterBadge: {
     backgroundColor: "rgba(84, 244, 252, 0.15)",
@@ -2660,18 +3433,18 @@ const styles = StyleSheet.create({
   counterBadgeText: {
     fontSize: 10.5,
     fontWeight: "700",
-    color: "#54f4fc",
+    color: colors.accent,
     fontFamily: "monospace",
   },
   listContent: {
     paddingBottom: 24,
   },
   accountCard: {
-    backgroundColor: "#070c16",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.2)",
+    borderColor: colors.borderAccent,
     borderLeftWidth: 3,
-    borderLeftColor: "#54f4fc",
+    borderLeftColor: colors.accent,
     borderRadius: 8,
     padding: 12,
     marginBottom: 10,
@@ -2692,7 +3465,7 @@ const styles = StyleSheet.create({
   accountName: {
     fontSize: 13,
     fontWeight: "700",
-    color: "#ffffff",
+    color: colors.textPrimary,
   },
   issuerBadge: {
     backgroundColor: "rgba(84, 244, 252, 0.1)",
@@ -2705,22 +3478,22 @@ const styles = StyleSheet.create({
   issuerBadgeText: {
     fontSize: 8,
     fontWeight: "700",
-    color: "#54f4fc",
+    color: colors.accent,
     letterSpacing: 0.6,
   },
   protocolBadge: {
-    backgroundColor: "#0f172a",
+    backgroundColor: colors.bgElevated,
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 4,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.1)",
+    borderColor: colors.borderSubtle,
   },
   protocolBadgeText: {
     fontSize: 8.5,
     fontWeight: "700",
     letterSpacing: 0.8,
-    color: "#94a3b8",
+    color: colors.textMuted,
     fontFamily: "monospace",
   },
   tokenRow: {
@@ -2743,19 +3516,19 @@ const styles = StyleSheet.create({
   tokenLockedText: {
     fontSize: 11,
     fontWeight: "700",
-    color: "#f59e0b",
+    color: colors.warning,
     letterSpacing: 1,
   },
   tokenLockedSubtext: {
     fontSize: 9,
-    color: "#94a3b8",
+    color: colors.textMuted,
     marginTop: 2,
   },
   totpToken: {
     fontSize: 26,
     fontWeight: "800",
     letterSpacing: 3,
-    color: "#54f4fc",
+    color: colors.accent,
     fontFamily: "monospace",
   },
   removeButton: {
@@ -2770,20 +3543,20 @@ const styles = StyleSheet.create({
     fontSize: 9.5,
     fontWeight: "700",
     letterSpacing: 0.8,
-    color: "#ef4444",
+    color: colors.danger,
   },
   secretHintText: {
     fontSize: 9.5,
-    color: "#64748b",
+    color: colors.textMuted,
     fontFamily: "monospace",
     letterSpacing: 0.5,
     marginTop: 4,
   },
   emptyCard: {
-    backgroundColor: "#070c16",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
     borderStyle: "dashed",
-    borderColor: "rgba(84, 244, 252, 0.2)",
+    borderColor: colors.borderAccent,
     borderRadius: 6,
     padding: 24,
     alignItems: "center",
@@ -2792,7 +3565,7 @@ const styles = StyleSheet.create({
   emptyBracket: {
     width: 28,
     height: 2,
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
     marginBottom: 12,
   },
   emptyTitle: {
@@ -2804,7 +3577,7 @@ const styles = StyleSheet.create({
   },
   emptyDescription: {
     fontSize: 11.5,
-    color: "#64748b",
+    color: colors.textMuted,
     textAlign: "center",
     lineHeight: 17,
   },
@@ -2818,19 +3591,19 @@ const styles = StyleSheet.create({
     alignItems: "center",
     paddingHorizontal: 16,
     paddingVertical: 14,
-    backgroundColor: "#070c16",
+    backgroundColor: colors.bgCard,
     borderBottomWidth: 1,
-    borderBottomColor: "rgba(84, 244, 252, 0.2)",
+    borderBottomColor: colors.borderAccent,
   },
   scannerNavTitle: {
     fontSize: 14,
     fontWeight: "700",
-    color: "#ffffff",
+    color: colors.textPrimary,
     letterSpacing: 0.5,
   },
   scannerNavSubtitle: {
     fontSize: 11,
-    color: "#94a3b8",
+    color: colors.textMuted,
     marginTop: 2,
   },
   scannerCloseButton: {
@@ -2841,7 +3614,7 @@ const styles = StyleSheet.create({
     borderRadius: 4,
   },
   scannerCloseButtonText: {
-    color: "#54f4fc",
+    color: colors.accent,
     fontWeight: "700",
     fontSize: 11,
     letterSpacing: 1,
@@ -2868,7 +3641,7 @@ const styles = StyleSheet.create({
     position: "absolute",
     width: 24,
     height: 24,
-    borderColor: "#54f4fc",
+    borderColor: colors.accent,
   },
   topLeftBracket: {
     top: 0,
@@ -2896,7 +3669,7 @@ const styles = StyleSheet.create({
   },
   viewfinderHint: {
     marginTop: 20,
-    color: "#ffffff",
+    color: colors.textPrimary,
     fontSize: 12,
     fontWeight: "600",
     backgroundColor: "rgba(0, 0, 0, 0.75)",
@@ -2911,12 +3684,12 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   cameraFallbackText: {
-    color: "#94a3b8",
+    color: colors.textMuted,
     fontSize: 13,
   },
   pushModalOverlay: {
     flex: 1,
-    backgroundColor: "rgba(0, 0, 0, 0.85)",
+    backgroundColor: colors.bgOverlay,
     justifyContent: "center",
     alignItems: "center",
     padding: 20,
@@ -2924,12 +3697,12 @@ const styles = StyleSheet.create({
   pushModalCard: {
     width: "100%",
     maxWidth: 380,
-    backgroundColor: "#070c16",
+    backgroundColor: colors.bgCard,
     borderWidth: 1.5,
-    borderColor: "#54f4fc",
+    borderColor: colors.accent,
     borderRadius: 12,
     padding: 20,
-    shadowColor: "#54f4fc",
+    shadowColor: colors.accent,
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.25,
     shadowRadius: 16,
@@ -2945,16 +3718,16 @@ const styles = StyleSheet.create({
     width: 8,
     height: 8,
     borderRadius: 4,
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
   },
   pushModalTitle: {
     fontSize: 12,
     fontWeight: "800",
-    color: "#54f4fc",
+    color: colors.accent,
     letterSpacing: 1.2,
   },
   pushDetailsBox: {
-    backgroundColor: "#0b1322",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
     borderColor: "rgba(84, 244, 252, 0.15)",
     borderRadius: 8,
@@ -2981,13 +3754,13 @@ const styles = StyleSheet.create({
     width: 5,
     height: 5,
     borderRadius: 2.5,
-    backgroundColor: "#54f4fc",
+    backgroundColor: colors.accent,
     marginRight: 4,
   },
   verifiedIdentityText: {
     fontSize: 8,
     fontWeight: "700",
-    color: "#54f4fc",
+    color: colors.accent,
     letterSpacing: 0.6,
   },
   crossAccountWarningBadge: {
@@ -3004,19 +3777,19 @@ const styles = StyleSheet.create({
     width: 5,
     height: 5,
     borderRadius: 2.5,
-    backgroundColor: "#f59e0b",
+    backgroundColor: colors.warning,
     marginRight: 4,
   },
   crossAccountWarningText: {
     fontSize: 8,
     fontWeight: "700",
-    color: "#f59e0b",
+    color: colors.warning,
     letterSpacing: 0.6,
   },
   crossAccountNotice: {
     marginTop: 8,
     fontSize: 10,
-    color: "#fbbf24",
+    color: colors.warning,
     lineHeight: 14,
     backgroundColor: "rgba(245, 158, 11, 0.08)",
     padding: 6,
@@ -3027,32 +3800,32 @@ const styles = StyleSheet.create({
   pushOriginLabel: {
     fontSize: 9,
     fontWeight: "700",
-    color: "#64748b",
+    color: colors.textMuted,
     letterSpacing: 1,
     marginBottom: 2,
   },
   pushOriginValue: {
     fontSize: 13,
     fontWeight: "700",
-    color: "#ffffff",
+    color: colors.textPrimary,
     marginBottom: 8,
   },
   pushEmailLabel: {
     fontSize: 9,
     fontWeight: "700",
-    color: "#64748b",
+    color: colors.textMuted,
     letterSpacing: 1,
     marginBottom: 2,
   },
   pushEmailValue: {
     fontSize: 12,
     fontWeight: "600",
-    color: "#94a3b8",
+    color: colors.textMuted,
     fontFamily: "monospace",
   },
   pushPromptText: {
     fontSize: 12,
-    color: "#cbd5e1",
+    color: colors.textSecondary,
     textAlign: "center",
     marginBottom: 16,
     lineHeight: 18,
@@ -3067,7 +3840,7 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: "rgba(84, 244, 252, 0.08)",
     borderWidth: 1.5,
-    borderColor: "#54f4fc",
+    borderColor: colors.accent,
     borderRadius: 8,
     paddingVertical: 14,
     alignItems: "center",
@@ -3076,26 +3849,26 @@ const styles = StyleSheet.create({
   numberOptionText: {
     fontSize: 22,
     fontWeight: "800",
-    color: "#54f4fc",
+    color: colors.accent,
     fontFamily: "monospace",
   },
   denyButton: {
     borderWidth: 1,
-    borderColor: "#ef4444",
+    borderColor: colors.danger,
     backgroundColor: "rgba(239, 68, 68, 0.08)",
     paddingVertical: 12,
     borderRadius: 8,
     alignItems: "center",
   },
   denyButtonText: {
-    color: "#ef4444",
+    color: colors.danger,
     fontSize: 11,
     fontWeight: "800",
     letterSpacing: 1,
   },
   policyDivider: {
     height: 1,
-    backgroundColor: "rgba(255, 255, 255, 0.08)",
+    backgroundColor: colors.borderSubtle,
     marginVertical: 14,
   },
   pinConfigRow: {
@@ -3105,15 +3878,15 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   pinChangeButton: {
-    backgroundColor: "rgba(84, 244, 252, 0.12)",
+    backgroundColor: colors.accentSoft,
     borderWidth: 1,
-    borderColor: "#54f4fc",
+    borderColor: colors.accent,
     paddingHorizontal: 12,
     paddingVertical: 8,
     borderRadius: 6,
   },
   pinChangeButtonText: {
-    color: "#54f4fc",
+    color: colors.accent,
     fontSize: 10,
     fontWeight: "800",
     letterSpacing: 0.6,
@@ -3133,7 +3906,7 @@ const styles = StyleSheet.create({
     borderRadius: 4,
   },
   auditClearBtnText: {
-    color: "#fb7185",
+    color: colors.danger,
     fontSize: 9,
     fontWeight: "800",
     letterSpacing: 0.8,
@@ -3143,9 +3916,9 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   auditItem: {
-    backgroundColor: "rgba(7, 12, 22, 0.85)",
+    backgroundColor: colors.bgCard,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.15)",
+    borderColor: colors.borderSubtle,
     borderRadius: 6,
     padding: 12,
   },
@@ -3167,7 +3940,7 @@ const styles = StyleSheet.create({
     borderColor: "rgba(16, 185, 129, 0.4)",
   },
   auditTypeBadgeDanger: {
-    backgroundColor: "rgba(239, 68, 68, 0.15)",
+    backgroundColor: colors.dangerSoft,
     borderWidth: 1,
     borderColor: "rgba(239, 68, 68, 0.4)",
   },
@@ -3179,38 +3952,38 @@ const styles = StyleSheet.create({
   auditTypeBadgeText: {
     fontSize: 9,
     fontWeight: "800",
-    color: "#94a3b8",
+    color: colors.textMuted,
     letterSpacing: 0.6,
   },
   auditTypeBadgeTextSuccess: {
-    color: "#10b981",
+    color: colors.success,
   },
   auditTypeBadgeTextDanger: {
-    color: "#ef4444",
+    color: colors.danger,
   },
   auditTypeBadgeTextInfo: {
-    color: "#54f4fc",
+    color: colors.accent,
   },
   auditTimeText: {
     fontSize: 10,
-    color: "#64748b",
+    color: colors.textMuted,
     fontFamily: "monospace",
   },
   auditItemTitle: {
     fontSize: 12,
     fontWeight: "700",
-    color: "#e2e8f0",
+    color: colors.textPrimary,
     marginBottom: 2,
   },
   auditItemDetails: {
     fontSize: 11,
-    color: "#94a3b8",
+    color: colors.textMuted,
     lineHeight: 16,
     marginBottom: 4,
   },
   auditItemOrigin: {
     fontSize: 10,
-    color: "#54f4fc",
+    color: colors.accent,
     fontFamily: "monospace",
   },
   auditItemAccount: {
@@ -3223,7 +3996,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   emptyAuditText: {
-    color: "#64748b",
+    color: colors.textMuted,
     fontSize: 11,
     fontStyle: "italic",
   },
@@ -3242,23 +4015,23 @@ const styles = StyleSheet.create({
     width: 6,
     height: 6,
     borderRadius: 3,
-    backgroundColor: "#f59e0b",
+    backgroundColor: colors.warning,
     marginRight: 6,
   },
   setupBadgeText: {
-    color: "#fbbf24",
+    color: colors.warning,
     fontSize: 9.5,
     fontWeight: "800",
     letterSpacing: 0.8,
   },
   pinInputField: {
-    backgroundColor: "rgba(15, 23, 42, 0.8)",
+    backgroundColor: colors.bgInput,
     borderWidth: 1,
-    borderColor: "rgba(84, 244, 252, 0.25)",
+    borderColor: colors.borderAccent,
     borderRadius: 8,
     paddingHorizontal: 14,
     paddingVertical: 12,
-    color: "#ffffff",
+    color: colors.textPrimary,
     fontSize: 14,
     width: "100%",
     marginBottom: 10,
@@ -3267,7 +4040,7 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
   pinErrorBanner: {
-    backgroundColor: "rgba(239, 68, 68, 0.15)",
+    backgroundColor: colors.dangerSoft,
     borderWidth: 1,
     borderColor: "rgba(239, 68, 68, 0.4)",
     paddingVertical: 8,
@@ -3278,12 +4051,12 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   pinErrorBannerText: {
-    color: "#ef4444",
+    color: colors.danger,
     fontSize: 10.5,
     fontWeight: "700",
   },
   orDividerText: {
-    color: "#64748b",
+    color: colors.textMuted,
     fontSize: 10,
     fontWeight: "700",
     letterSpacing: 0.8,
@@ -3295,7 +4068,7 @@ const styles = StyleSheet.create({
   },
   deleteModalOverlay: {
     flex: 1,
-    backgroundColor: "rgba(0, 0, 0, 0.85)",
+    backgroundColor: colors.bgOverlay,
     justifyContent: "center",
     alignItems: "center",
     padding: 20,
@@ -3303,12 +4076,12 @@ const styles = StyleSheet.create({
   deleteModalCard: {
     width: "100%",
     maxWidth: 380,
-    backgroundColor: "#070c16",
+    backgroundColor: colors.bgCard,
     borderWidth: 1.5,
     borderColor: "rgba(244, 63, 94, 0.6)",
     borderRadius: 12,
     padding: 20,
-    shadowColor: "#f43f5e",
+    shadowColor: colors.danger,
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.25,
     shadowRadius: 16,
@@ -3324,16 +4097,16 @@ const styles = StyleSheet.create({
     width: 8,
     height: 8,
     borderRadius: 4,
-    backgroundColor: "#f43f5e",
+    backgroundColor: colors.danger,
   },
   deleteModalTitle: {
     fontSize: 12,
     fontWeight: "800",
-    color: "#f43f5e",
+    color: colors.danger,
     letterSpacing: 1.2,
   },
   deleteDetailsBox: {
-    backgroundColor: "#0b1322",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
     borderColor: "rgba(244, 63, 94, 0.2)",
     borderRadius: 8,
@@ -3343,38 +4116,38 @@ const styles = StyleSheet.create({
   deleteIdentityLabel: {
     fontSize: 9,
     fontWeight: "700",
-    color: "#94a3b8",
+    color: colors.textMuted,
     letterSpacing: 1,
     marginBottom: 2,
   },
   deleteIdentityValue: {
     fontSize: 13,
     fontWeight: "700",
-    color: "#ffffff",
+    color: colors.textPrimary,
     marginBottom: 8,
   },
   deleteIssuerLabel: {
     fontSize: 9,
     fontWeight: "700",
-    color: "#94a3b8",
+    color: colors.textMuted,
     letterSpacing: 1,
     marginBottom: 2,
   },
   deleteIssuerValue: {
     fontSize: 11,
     fontWeight: "600",
-    color: "#54f4fc",
+    color: colors.accent,
     marginBottom: 6,
   },
   deleteKeyHintText: {
     fontSize: 9.5,
     fontFamily: "monospace",
-    color: "#64748b",
+    color: colors.textMuted,
     letterSpacing: 0.5,
   },
   deleteWarningNotice: {
     fontSize: 11,
-    color: "#cbd5e1",
+    color: colors.textSecondary,
     lineHeight: 16,
     marginBottom: 18,
   },
@@ -3385,7 +4158,7 @@ const styles = StyleSheet.create({
   deleteModalCancelBtn: {
     flex: 1,
     paddingVertical: 11,
-    backgroundColor: "rgba(255, 255, 255, 0.05)",
+    backgroundColor: colors.bgElevated,
     borderWidth: 1,
     borderColor: "rgba(255, 255, 255, 0.15)",
     borderRadius: 6,
@@ -3395,17 +4168,17 @@ const styles = StyleSheet.create({
   deleteModalCancelText: {
     fontSize: 11,
     fontWeight: "700",
-    color: "#94a3b8",
+    color: colors.textMuted,
     letterSpacing: 0.8,
   },
   deleteModalConfirmBtn: {
     flex: 1,
     paddingVertical: 11,
-    backgroundColor: "#e11d48",
+    backgroundColor: colors.danger,
     borderRadius: 6,
     alignItems: "center",
     justifyContent: "center",
-    shadowColor: "#e11d48",
+    shadowColor: colors.danger,
     shadowOffset: { width: 0, height: 2 },
     shadowOpacity: 0.35,
     shadowRadius: 6,
@@ -3414,7 +4187,108 @@ const styles = StyleSheet.create({
   deleteModalConfirmText: {
     fontSize: 11,
     fontWeight: "800",
-    color: "#ffffff",
+    color: colors.textPrimary,
     letterSpacing: 0.8,
+  },
+  driftWarningBanner: {
+    backgroundColor: colors.warningSoft,
+    borderWidth: 1,
+    borderColor: "rgba(245, 158, 11, 0.4)",
+    borderRadius: 8,
+    padding: 10,
+    marginBottom: 10,
+  },
+  driftWarningText: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: colors.warning,
+    lineHeight: 14,
+  },
+  minimizedChallengeBanner: {
+    backgroundColor: colors.accentSoft,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    borderRadius: 8,
+    padding: 10,
+    marginBottom: 10,
+  },
+  minimizedChallengeText: {
+    fontSize: 10,
+    fontWeight: "800",
+    color: colors.accent,
+    textAlign: "center",
+    letterSpacing: 0.6,
+  },
+  revokedBadge: {
+    backgroundColor: colors.dangerSoft,
+    borderWidth: 1,
+    borderColor: "rgba(244, 63, 94, 0.45)",
+    borderRadius: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    marginTop: 4,
+    alignSelf: "flex-start",
+  },
+  revokedBadgeText: {
+    fontSize: 8.5,
+    fontWeight: "800",
+    color: colors.danger,
+    letterSpacing: 0.5,
+  },
+  cardActionsGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+  cardActivityBtn: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  cardActivityBtnText: {
+    fontSize: 9,
+    fontWeight: "700",
+    color: colors.accent,
+    letterSpacing: 0.5,
+  },
+  immutableBadgeText: {
+    fontSize: 8.5,
+    fontWeight: "800",
+    color: colors.success,
+    letterSpacing: 0.8,
+  },
+  lockChallengeNotice: {
+    backgroundColor: colors.accentSoft,
+    borderWidth: 1,
+    borderColor: "rgba(84, 244, 252, 0.4)",
+    borderRadius: 8,
+    padding: 10,
+    marginBottom: 14,
+    width: "100%",
+  },
+  lockChallengeNoticeText: {
+    fontSize: 10,
+    fontWeight: "800",
+    color: colors.accent,
+    textAlign: "center",
+    letterSpacing: 0.5,
+  },
+  activityModalCard: {
+    width: "100%",
+    maxWidth: 420,
+    maxHeight: "80%",
+    backgroundColor: colors.bgCard,
+    borderWidth: 1,
+    borderColor: colors.borderAccent,
+    borderRadius: 12,
+    padding: 18,
+  },
+  activityAccountLabel: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: colors.accent,
+    marginBottom: 12,
+  },
+  activityScrollList: {
+    maxHeight: 380,
   },
 });

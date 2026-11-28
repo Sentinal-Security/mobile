@@ -4,7 +4,6 @@ import {
   generateTotp,
   normalizeBase32Secret,
   parseOtpAuthUri,
-  buildChallengeOptions,
 } from "../totp.ts";
 
 test("normalizeBase32Secret normalizes 0/1 typos and strips whitespace", () => {
@@ -33,20 +32,6 @@ test("parseOtpAuthUri parses valid URI and handles malformed percent encoding sa
   // Malformed % sequence must not throw URIError
   const malformed = parseOtpAuthUri("otpauth://totp/bad%ZZlabel?secret=JBSWY3DP&issuer=Bad%2");
   assert.ok(malformed);
-  assert.equal(malformed.secret, "JBSWY3DP");
+  assert.equal(malformed?.secret, "JBSWY3DP");
   assert.equal(parseOtpAuthUri("https://example.com"), null);
-});
-
-test("buildChallengeOptions returns 3 unique 2-digit options including matchCode", () => {
-  const opts = buildChallengeOptions("42");
-  assert.equal(opts.length, 3);
-  assert.equal(new Set(opts).size, 3);
-  assert.ok(opts.includes("42"));
-  for (const o of opts) {
-    assert.match(o, /^\d{2}$/);
-  }
-
-  const fallbackOpts = buildChallengeOptions("invalid");
-  assert.equal(fallbackOpts.length, 3);
-  assert.ok(fallbackOpts.includes("42"));
 });

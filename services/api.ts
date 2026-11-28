@@ -1,4 +1,17 @@
 export const API_BASE_URL = "https://backend-pi68.onrender.com";
+export const WEB_PORTAL_URL = "https://web-beta-orcin-33.vercel.app";
+
+export interface MobileSessionUser {
+  userId: number;
+  email: string;
+  fullName: string;
+  role?: string;
+  company?: string;
+  mfaEnabled?: boolean;
+  mfaSecret?: string;
+  ssoToken?: string;
+  profilePicture?: string | null;
+}
 
 export interface MfaSetupResponse {
   success: boolean;
@@ -16,6 +29,18 @@ export interface AuthResponse {
   fullName?: string;
   mfaEnabled?: boolean;
   mfaRequired?: boolean;
+}
+
+export interface ServerAuditLogEntry {
+  id: number;
+  actionType: string;
+  category: string;
+  severity: string;
+  targetResource?: string;
+  details: string;
+  ipAddress?: string;
+  userAgent?: string;
+  createdAt: string;
 }
 
 export async function setupMfa(userId: number): Promise<MfaSetupResponse> {
@@ -54,6 +79,72 @@ export async function disableMfa(userId: number): Promise<AuthResponse> {
   return res.json();
 }
 
+export async function bindDevice(payload: {
+  email: string;
+  deviceUuid: string;
+  deviceName: string;
+  platform: string;
+  pushToken?: string | null;
+  totpCode: string;
+}): Promise<{ success: boolean; data?: { serverEpochMs?: number; mfaEnabled?: boolean } }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${API_BASE_URL}/api/mfa/devices/bind`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function unbindDevice(payload: {
+  email: string;
+  deviceUuid: string;
+}): Promise<{ success: boolean; message?: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${API_BASE_URL}/api/mfa/devices/unbind`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchAccountActivity(params: {
+  email: string;
+  totpCode: string;
+  deviceUuid: string;
+  limit?: number;
+}): Promise<{ success: boolean; message?: string; data?: ServerAuditLogEntry[] }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const query = new URLSearchParams({
+      email: params.email,
+      totpCode: params.totpCode,
+      deviceUuid: params.deviceUuid,
+      limit: String(params.limit ?? 25),
+    });
+    const res = await fetch(`${API_BASE_URL}/api/mfa/account-activity?${query.toString()}`, {
+      signal: controller.signal,
+    });
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function recordMobileTelemetry(payload: {
   userId?: number;
   userEmail?: string;
@@ -80,5 +171,80 @@ export async function recordMobileTelemetry(payload: {
     clearTimeout(timer);
   } catch {
     // Fire and forget
+  }
+}
+
+export async function loginMobileAccount(
+  email: string,
+  password: string
+): Promise<{ success: boolean; message?: string; user?: MobileSessionUser }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const res = await fetch(`${API_BASE_URL}/api/auth/mobile-login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: email.trim().toLowerCase(), password }),
+      signal: controller.signal,
+    });
+    const json = await res.json();
+    if (!json.success) {
+      return { success: false, message: json.message || "Invalid email or password." };
+    }
+    return {
+      success: true,
+      message: json.message,
+      user: {
+        userId: Number(json.userId),
+        email: String(json.email || email).trim().toLowerCase(),
+        fullName: String(json.fullName || email),
+        role: json.role,
+        company: json.company,
+        mfaEnabled: Boolean(json.mfaEnabled),
+        mfaSecret: json.mfaSecret || undefined,
+        ssoToken: json.ssoToken,
+        profilePicture: json.profilePicture ?? null,
+      },
+    };
+  } catch {
+    return { success: false, message: "Cannot reach backend server. Check your internet connection." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchPersonalAuditLogs(
+  userId: number,
+  limit = 30
+): Promise<{ success: boolean; message?: string; data?: ServerAuditLogEntry[] }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(`${API_BASE_URL}/api/auth/audit-logs?userId=${userId}&limit=${limit}`, {
+      signal: controller.signal,
+    });
+    return await res.json();
+  } catch {
+    return { success: false, message: "Failed to load account activity logs." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function logoutMobileSession(ssoToken?: string): Promise<void> {
+  if (!ssoToken) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    await fetch(`${API_BASE_URL}/api/auth/logout`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ssoToken }),
+      signal: controller.signal,
+    });
+  } catch {
+    // Ignore transient network failures during sign-out cleanup
+  } finally {
+    clearTimeout(timer);
   }
 }
