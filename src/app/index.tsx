@@ -67,6 +67,14 @@ import {
   recordPinFailure,
   resetPinFailures,
 } from "@/utils/vault";
+import {
+  DEFAULT_MOBILE_CONFIG,
+  loadCachedMobileConfig,
+  syncMobileConfig,
+  buildNumberMatchOptions,
+  type MobileRemoteConfig,
+  type PushApprovalMode,
+} from "@/utils/remoteConfig";
 
 async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -93,6 +101,8 @@ interface PendingChallenge {
   userId: number;
   email: string;
   clientOrigin: string;
+  matchCode?: string;
+  approvalMode?: PushApprovalMode;
 }
 
 export default function AuthenticatorScreen() {
@@ -159,6 +169,9 @@ export default function AuthenticatorScreen() {
   const [mobileCaptchaVerified, setMobileCaptchaVerified] = useState(false);
   const [captchaIndex, setCaptchaIndex] = useState(0);
   const [themeMode, setThemeMode] = useState<"dark" | "light">("dark");
+  const [mobileConfig, setMobileConfig] = useState<MobileRemoteConfig>(DEFAULT_MOBILE_CONFIG);
+  const mobileConfigRef = useRef<MobileRemoteConfig>(DEFAULT_MOBILE_CONFIG);
+  mobileConfigRef.current = mobileConfig;
   const themeColors = themeMode === "light" ? LIGHT_COLORS : DARK_COLORS;
   const styles = useMemo(() => createStyles(themeColors), [themeColors]);
   const [personalLogs, setPersonalLogs] = useState<ServerAuditLogEntry[]>([]);
@@ -313,6 +326,11 @@ export default function AuthenticatorScreen() {
         if ((savedTheme === "light" || savedTheme === "dark") && isMounted) {
           setThemeMode(savedTheme);
         }
+
+        const cachedConfig = await withTimeout(loadCachedMobileConfig(), 1000);
+        if (cachedConfig && isMounted) {
+          setMobileConfig(cachedConfig);
+        }
       } catch {
       } finally {
         if (isMounted) {
@@ -325,6 +343,13 @@ export default function AuthenticatorScreen() {
           // Ignore splash screen lifecycle notice
         }
       }
+
+      // Phase 1b: Revalidate remote mobile config in background (non-blocking)
+      syncMobileConfig(API_BASE_URL).then((fresh) => {
+        if (fresh && isMounted) {
+          setMobileConfig(fresh);
+        }
+      }).catch(() => {});
 
       // Phase 2: Setup push notification channel and acquire token quietly without blocking the UI
       try {
@@ -679,6 +704,14 @@ export default function AuthenticatorScreen() {
           );
           return;
         }
+        if (
+          typeof json.data?.configVersion === "number" &&
+          json.data.configVersion > mobileConfigRef.current.configVersion
+        ) {
+          syncMobileConfig(API_BASE_URL).then((fresh) => {
+            if (fresh && isMounted) setMobileConfig(fresh);
+          }).catch(() => {});
+        }
         if (json.success && json.data?.hasPending && json.data.challenge) {
           const ch = json.data.challenge;
           if (!isMounted || authInFlightRef.current) return;
@@ -713,6 +746,8 @@ export default function AuthenticatorScreen() {
               userId: ch.userId,
               email: ch.email,
               clientOrigin: ch.clientOrigin || "Sentinel Web Portal",
+              matchCode: typeof ch.matchCode === "string" ? ch.matchCode : undefined,
+              approvalMode: ch.approvalMode === "NUMBER_MATCH" ? "NUMBER_MATCH" : "YES_NO",
             };
           });
         } else if (json.success && !json.data?.hasPending) {
@@ -2177,7 +2212,7 @@ export default function AuthenticatorScreen() {
             <View style={styles.pushModalCard}>
               <View style={styles.pushHeaderRow}>
                 <View style={styles.pushStatusDot} />
-                <Text style={styles.pushModalTitle}>INCOMING SIGN-IN REQUEST</Text>
+                <Text style={styles.pushModalTitle}>{mobileConfig.pushPromptTitle}</Text>
               </View>
 
               <View style={styles.pushDetailsBox}>
@@ -2217,31 +2252,65 @@ export default function AuthenticatorScreen() {
                 )}
               </View>
 
-              <Text style={styles.pushPromptText}>
-                Confirm this sign-in request using device biometrics.
-              </Text>
-
-              <View style={styles.numberOptionsRow}>
-                <TouchableOpacity
-                  disabled={respondingChallenge}
-                  style={[styles.numberOptionButton, { flex: 1, backgroundColor: "rgba(16, 185, 129, 0.16)", borderColor: "#10b981" }]}
-                  onPress={() => handleRespondChallenge("APPROVE", "YES")}
-                >
-                  <Text style={[styles.numberOptionText, { fontSize: 15, color: "#34d399" }]}>
-                    {respondingChallenge ? "..." : "Approve"}
+              {(pendingChallenge.approvalMode || mobileConfig.pushApprovalMode) === "NUMBER_MATCH" && pendingChallenge.matchCode ? (
+                <>
+                  <Text style={styles.pushPromptText}>
+                    Select the number displayed on your browser screen to approve access (biometrics required):
                   </Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  disabled={respondingChallenge}
-                  style={[styles.numberOptionButton, { flex: 1, backgroundColor: "rgba(244, 63, 94, 0.16)", borderColor: "#f43f5e" }]}
-                  onPress={() => handleRespondChallenge("DENY")}
-                >
-                  <Text style={[styles.numberOptionText, { fontSize: 15, color: "#fb7185" }]}>
-                    {respondingChallenge ? "..." : "Deny"}
+                  <View style={styles.numberOptionsRow}>
+                    {buildNumberMatchOptions(pendingChallenge.matchCode).map((opt) => (
+                      <TouchableOpacity
+                        key={opt}
+                        disabled={respondingChallenge}
+                        style={styles.numberOptionButton}
+                        onPress={() => handleRespondChallenge("APPROVE", opt)}
+                      >
+                        <Text style={styles.numberOptionText}>{respondingChallenge ? "..." : opt}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  <TouchableOpacity
+                    disabled={respondingChallenge}
+                    style={[
+                      styles.numberOptionButton,
+                      { width: "100%", marginTop: 10, backgroundColor: "rgba(244, 63, 94, 0.16)", borderColor: "#f43f5e" },
+                    ]}
+                    onPress={() => handleRespondChallenge("DENY")}
+                  >
+                    <Text style={[styles.numberOptionText, { fontSize: 15, color: "#fb7185" }]}>
+                      {respondingChallenge ? "..." : mobileConfig.pushDenyLabel}
+                    </Text>
+                  </TouchableOpacity>
+                </>
+              ) : (
+                <>
+                  <Text style={styles.pushPromptText}>
+                    {mobileConfig.pushPromptSubtitle}
                   </Text>
-                </TouchableOpacity>
-              </View>
+
+                  <View style={styles.numberOptionsRow}>
+                    <TouchableOpacity
+                      disabled={respondingChallenge}
+                      style={[styles.numberOptionButton, { flex: 1, backgroundColor: "rgba(16, 185, 129, 0.16)", borderColor: "#10b981" }]}
+                      onPress={() => handleRespondChallenge("APPROVE", "YES")}
+                    >
+                      <Text style={[styles.numberOptionText, { fontSize: 15, color: "#34d399" }]}>
+                        {respondingChallenge ? "..." : mobileConfig.pushApproveLabel}
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      disabled={respondingChallenge}
+                      style={[styles.numberOptionButton, { flex: 1, backgroundColor: "rgba(244, 63, 94, 0.16)", borderColor: "#f43f5e" }]}
+                      onPress={() => handleRespondChallenge("DENY")}
+                    >
+                      <Text style={[styles.numberOptionText, { fontSize: 15, color: "#fb7185" }]}>
+                        {respondingChallenge ? "..." : mobileConfig.pushDenyLabel}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
             </View>
           </View>
         </Modal>
