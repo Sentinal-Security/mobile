@@ -166,17 +166,20 @@ export default function AuthenticatorScreen() {
   const [personalLogsError, setPersonalLogsError] = useState<string | null>(null);
 
   const activeSessionUser =
-    signedInAccounts.find((a) => a.email === activeAccountEmail) || signedInAccounts[0] || null;
+    signedInAccounts.find((a) => a && typeof a.email === "string" && a.email === activeAccountEmail) ||
+    signedInAccounts.find((a) => a && typeof a.email === "string") ||
+    null;
   const visibleAccounts = useMemo(() => {
-    if (!activeSessionUser) return [];
+    if (!activeSessionUser || typeof activeSessionUser.email !== "string") return [];
     const activeEmail = activeSessionUser.email.trim().toLowerCase();
     const otherSessionEmails = new Set(
       signedInAccounts
+        .filter((s) => s && typeof s.email === "string")
         .map((s) => s.email.trim().toLowerCase())
         .filter((e) => e !== activeEmail)
     );
     return accounts.filter((a) => {
-      const accName = (a.name || "").trim().toLowerCase();
+      const accName = (typeof a?.name === "string" ? a.name : "").trim().toLowerCase();
       if (accName === activeEmail) return true;
       return !otherSessionEmails.has(accName);
     });
@@ -291,10 +294,14 @@ export default function AuthenticatorScreen() {
           try {
             const parsed = JSON.parse(rawSessions);
             if (Array.isArray(parsed?.accounts)) {
-              setSignedInAccounts(parsed.accounts);
+              const validAccounts = parsed.accounts.filter(
+                (acc: unknown): acc is MobileSessionUser =>
+                  Boolean(acc && typeof acc === "object" && typeof (acc as MobileSessionUser).email === "string" && (acc as MobileSessionUser).email.trim().length > 0)
+              );
+              setSignedInAccounts(validAccounts);
             }
-            if (parsed?.activeEmail) {
-              setActiveAccountEmail(String(parsed.activeEmail));
+            if (typeof parsed?.activeEmail === "string" && parsed.activeEmail.trim().length > 0) {
+              setActiveAccountEmail(parsed.activeEmail);
             }
           } catch {}
         }
