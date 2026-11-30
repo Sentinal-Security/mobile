@@ -2211,7 +2211,7 @@ export default function AuthenticatorScreen() {
               </View>
 
               <Text style={styles.pushPromptText}>
-                Approve this sign-in request? (Biometrics required to confirm YES)
+                Confirm this sign-in request using device biometrics.
               </Text>
 
               <View style={styles.numberOptionsRow}>
@@ -2221,7 +2221,7 @@ export default function AuthenticatorScreen() {
                   onPress={() => handleRespondChallenge("APPROVE", "YES")}
                 >
                   <Text style={[styles.numberOptionText, { fontSize: 15, color: "#34d399" }]}>
-                    {respondingChallenge ? "..." : "YES, APPROVE"}
+                    {respondingChallenge ? "..." : "Approve"}
                   </Text>
                 </TouchableOpacity>
 
@@ -2231,7 +2231,7 @@ export default function AuthenticatorScreen() {
                   onPress={() => handleRespondChallenge("DENY")}
                 >
                   <Text style={[styles.numberOptionText, { fontSize: 15, color: "#fb7185" }]}>
-                    {respondingChallenge ? "..." : "NO, DENY"}
+                    {respondingChallenge ? "..." : "Deny"}
                   </Text>
                 </TouchableOpacity>
               </View>
