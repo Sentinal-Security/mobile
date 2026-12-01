@@ -121,6 +121,33 @@ export async function unbindDevice(payload: {
   }
 }
 
+export interface BoundDevice {
+  deviceUuid: string;
+  deviceName: string;
+  platform: string;
+  hasPushToken: boolean;
+  lastSeenAt: string | null;
+  createdAt: string | null;
+}
+
+export async function fetchBoundDevices(
+  email: string
+): Promise<{ success: boolean; message?: string; data?: BoundDevice[] }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(
+      `${API_BASE_URL}/api/mfa/devices?email=${encodeURIComponent(email.trim().toLowerCase())}`,
+      { signal: controller.signal }
+    );
+    return await res.json();
+  } catch {
+    return { success: false, message: "Could not reach the server." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function fetchAccountActivity(params: {
   email: string;
   totpCode: string;

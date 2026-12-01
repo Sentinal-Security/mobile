@@ -195,6 +195,11 @@ export function ImageCaptcha({
   const [challenge, setChallenge] = useState<ImageChallenge>(() => generateDynamicChallenge());
   const [selectedIndices, setSelectedIndices] = useState<number[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    if (verified) setExpanded(false);
+  }, [verified]);
 
   useEffect(() => {
     setChallenge((prev) => generateDynamicChallenge(prev.target));
@@ -255,34 +260,76 @@ export function ImageCaptcha({
         marginBottom: 14,
       }}
     >
-      <View
+      <TouchableOpacity
+        onPress={() => {
+          if (!verified) setExpanded((prev) => !prev);
+        }}
+        disabled={verified}
+        activeOpacity={0.7}
         style={{
           flexDirection: "row",
-          justifyContent: "space-between",
           alignItems: "center",
-          marginBottom: verified ? 0 : 8,
+          marginBottom: expanded && !verified ? 10 : 0,
         }}
       >
+        <View
+          style={{
+            width: 22,
+            height: 22,
+            borderRadius: 4,
+            borderWidth: 2,
+            borderColor: verified ? themeColors.success : themeColors.textMuted,
+            backgroundColor: verified ? themeColors.success : "transparent",
+            alignItems: "center",
+            justifyContent: "center",
+            marginRight: 10,
+          }}
+        >
+          {verified && (
+            <View
+              style={{
+                width: 6,
+                height: 11,
+                borderRightWidth: 2,
+                borderBottomWidth: 2,
+                borderColor: "#020617",
+                transform: [{ rotate: "45deg" }],
+                marginTop: -2,
+              }}
+            />
+          )}
+        </View>
         <Text
           style={{
             color: verified ? themeColors.success : themeColors.textPrimary,
-            fontSize: 12,
-            fontWeight: "700",
+            fontSize: 13,
+            fontWeight: "600",
           }}
         >
-          {verified
-            ? "HUMAN VERIFIED"
-            : `SELECT ALL: ${challenge.label.toUpperCase()}`}
+          {verified ? "Human verified" : "I'm not a robot"}
         </Text>
-        <TouchableOpacity onPress={handleCycle}>
-          <Text style={{ color: themeColors.accent, fontSize: 11, fontWeight: "700" }}>
-            NEW
-          </Text>
-        </TouchableOpacity>
-      </View>
+      </TouchableOpacity>
 
-      {!verified && (
+      {!verified && expanded && (
         <>
+          <View
+            style={{
+              flexDirection: "row",
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginBottom: 8,
+            }}
+          >
+            <Text style={{ color: themeColors.textPrimary, fontSize: 12, fontWeight: "700" }}>
+              {`SELECT ALL: ${challenge.label.toUpperCase()}`}
+            </Text>
+            <TouchableOpacity onPress={handleCycle}>
+              <Text style={{ color: themeColors.accent, fontSize: 11, fontWeight: "700" }}>
+                NEW
+              </Text>
+            </TouchableOpacity>
+          </View>
+
           <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 6 }}>
             {challenge.tiles.map((tile, idx) => {
               const isSelected = selectedIndices.includes(idx);

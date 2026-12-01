@@ -22,7 +22,6 @@ import {
 import * as WebBrowser from "expo-web-browser";
 import * as Clipboard from "expo-clipboard";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { CameraView, useCameraPermissions } from "expo-camera";
 import * as Notifications from "expo-notifications";
 import * as LocalAuthentication from "expo-local-authentication";
 import * as SplashScreen from "expo-splash-screen";
@@ -33,13 +32,13 @@ import { ImageCaptcha, IMAGE_CAPTCHA_POOL_LENGTH } from "../components/ImageCapt
 import {
   generateTotp,
   getSecondsRemaining,
-  parseOtpAuthUri,
-  normalizeBase32Secret,
 } from "@/utils/totp";
 import {
   recordMobileTelemetry,
   bindDevice,
   unbindDevice,
+  fetchBoundDevices,
+  type BoundDevice,
   fetchAccountActivity,
   loginMobileAccount,
   logoutMobileSession,
@@ -96,6 +95,9 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null
 const PORTAL_URL = "https://web-beta-orcin-33.vercel.app/";
 const API_BASE_URL = "https://backend-pi68.onrender.com";
 
+type AppTab = "DEVICES" | "KEYS" | "PROFILE";
+const TAB_ORDER: AppTab[] = ["DEVICES", "KEYS", "PROFILE"];
+
 interface PendingChallenge {
   id: number;
   userId: number;
@@ -114,7 +116,7 @@ export default function AuthenticatorScreen() {
   const [isLoaded, setIsLoaded] = useState(false);
   const [isStartupComplete, setIsStartupComplete] = useState(false);
   const [isHardwareVault, setIsHardwareVault] = useState<boolean | null>(null);
-  const [activeTab, setActiveTab] = useState<"CODES" | "PAIR" | "SECURITY">("CODES");
+  const [activeTab, setActiveTab] = useState<AppTab>("KEYS");
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
   const [accountToDelete, setAccountToDelete] = useState<TotpAccount | null>(null);
   const pagerRef = useRef<ScrollView>(null);
@@ -126,19 +128,16 @@ export default function AuthenticatorScreen() {
   const [requireBiometrics, setRequireBiometrics] = useState(true);
   const [isVaultUnlocked, setIsVaultUnlocked] = useState(false);
 
-  // Enrollment State (Camera vs Manual Segmented Mode)
-  const [enrollmentTab, setEnrollmentTab] = useState<"SCAN" | "MANUAL">("SCAN");
-  const [accountName, setAccountName] = useState("");
-  const [accountIssuer, setAccountIssuer] = useState("");
-  const [secretKey, setSecretKey] = useState("");
-  const [manualValidationError, setManualValidationError] = useState<string | null>(null);
-  const [isResolvingSecret, setIsResolvingSecret] = useState(false);
-  const [resolvedIdentity, setResolvedIdentity] = useState<string | null>(null);
+  // Devices tab & Profile state
+  const [boundDevices, setBoundDevices] = useState<BoundDevice[]>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+  const [confirmRemoveUuid, setConfirmRemoveUuid] = useState<string | null>(null);
+  const [removingDeviceUuid, setRemovingDeviceUuid] = useState<string | null>(null);
+  const [showDeviceDetails, setShowDeviceDetails] = useState(false);
 
-  // TOTP Clock and Scanner
+  // TOTP Clock
   const [remainingSeconds, setRemainingSeconds] = useState(getSecondsRemaining());
-  const [showScanner, setShowScanner] = useState(false);
-  const [permission, requestPermission, getCameraPermission] = useCameraPermissions();
 
   // Out-of-band Push Challenge
   const [pendingChallenge, setPendingChallenge] = useState<PendingChallenge | null>(null);
@@ -210,11 +209,7 @@ export default function AuthenticatorScreen() {
 
   // Native dialog and scanner concurrency guards
   const authInFlightRef = useRef(false);
-  const scanLockRef = useRef(false);
   const lastBoundSignaturesRef = useRef<Map<string, string>>(new Map());
-  const resolveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const getCameraPermissionRef = useRef(getCameraPermission);
-  getCameraPermissionRef.current = getCameraPermission;
 
   // Non-blocking, defensive startup initialization lifecycle
   useEffect(() => {
@@ -661,8 +656,7 @@ export default function AuthenticatorScreen() {
       if (
         !isMounted ||
         AppState.currentState !== "active" ||
-        authInFlightRef.current ||
-        showScanner
+        authInFlightRef.current
       ) {
         return;
       }
@@ -773,7 +767,7 @@ export default function AuthenticatorScreen() {
         clearInterval(pollInterval);
       }
     };
-  }, [activeSessionUser?.email, deviceUuid, isLoaded, isStartupComplete, showScanner]);
+  }, [activeSessionUser?.email, deviceUuid, isLoaded, isStartupComplete]);
 
 
 
@@ -789,29 +783,77 @@ export default function AuthenticatorScreen() {
     }
   };
 
-  const handleSelectTab = (tab: "CODES" | "PAIR" | "SECURITY") => {
+  const handleSelectTab = (tab: AppTab) => {
     setActiveTab(tab);
     if (Platform.OS !== "web") {
-      const index = tab === "CODES" ? 0 : tab === "PAIR" ? 1 : 2;
-      pagerRef.current?.scrollTo({ x: index * pageWidth, animated: true });
+      pagerRef.current?.scrollTo({ x: TAB_ORDER.indexOf(tab) * pageWidth, animated: true });
     }
   };
 
   const handleScrollEnd = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const offsetX = e.nativeEvent.contentOffset.x;
-    const pageIndex = Math.round(offsetX / pageWidth);
-    if (pageIndex === 0 && activeTab !== "CODES") setActiveTab("CODES");
-    else if (pageIndex === 1 && activeTab !== "PAIR") setActiveTab("PAIR");
-    else if (pageIndex === 2 && activeTab !== "SECURITY") setActiveTab("SECURITY");
+    const pageIndex = Math.round(e.nativeEvent.contentOffset.x / pageWidth);
+    const next = TAB_ORDER[pageIndex];
+    if (next && next !== activeTab) setActiveTab(next);
   };
 
   // Re-align horizontal pager when viewport resizes dynamically (native mobile)
   useEffect(() => {
     if (Platform.OS !== "web") {
-      const index = activeTab === "CODES" ? 0 : activeTab === "PAIR" ? 1 : 2;
-      pagerRef.current?.scrollTo({ x: index * pageWidth, animated: false });
+      pagerRef.current?.scrollTo({ x: TAB_ORDER.indexOf(activeTab) * pageWidth, animated: false });
     }
   }, [pageWidth]);
+
+  // Devices tab: phones bound to the active account
+  const loadBoundDevices = async () => {
+    const email = activeSessionUser?.email;
+    if (!email) {
+      setBoundDevices([]);
+      return;
+    }
+    setDevicesLoading(true);
+    setDevicesError(null);
+    const res = await fetchBoundDevices(email);
+    setDevicesLoading(false);
+    if (res.success && Array.isArray(res.data)) {
+      setBoundDevices(res.data);
+    } else {
+      setDevicesError(res.message || "Could not load devices.");
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === "DEVICES" && isVaultUnlocked && activeSessionUser?.email) {
+      loadBoundDevices();
+    }
+    setConfirmRemoveUuid(null);
+  }, [activeTab, activeSessionUser?.email, isVaultUnlocked]);
+
+  const handleRemoveBoundDevice = async (target: BoundDevice) => {
+    const email = activeSessionUser?.email?.trim().toLowerCase();
+    if (!email) return;
+    setRemovingDeviceUuid(target.deviceUuid);
+    try {
+      const res = await unbindDevice({ email, deviceUuid: target.deviceUuid });
+      if (!res?.success) {
+        setDevicesError(res?.message || "Could not remove device.");
+      } else {
+        recordAuditLog({
+          eventType: "DEVICE_UNBOUND",
+          title: "Device Removed",
+          details: `Removed ${target.deviceName || "device"} from ${email}`,
+          account: email,
+        })
+          .then((log) => setAuditLogs((prev) => [log, ...prev]))
+          .catch(() => {});
+      }
+    } catch {
+      setDevicesError("Could not reach the server.");
+    } finally {
+      setRemovingDeviceUuid(null);
+      setConfirmRemoveUuid(null);
+      loadBoundDevices();
+    }
+  };
 
   const openPortalUrl = async (url: string = PORTAL_URL) => {
     try {
@@ -1058,158 +1100,6 @@ export default function AuthenticatorScreen() {
     }
   };
 
-  const resolveSecretIdentity = async (candidateSecret: string) => {
-    if (candidateSecret.length < 8) return;
-    setIsResolvingSecret(true);
-    try {
-      const res = await fetch(`${API_BASE_URL}/api/mfa/resolve-secret?secret=${encodeURIComponent(candidateSecret)}`);
-      const json = await res.json();
-      if (json.success && json.data) {
-        if (json.data.email) {
-          setAccountName(json.data.email);
-        }
-        if (json.data.issuer) {
-          setAccountIssuer(json.data.issuer);
-        }
-        setResolvedIdentity(`${json.data.email} (${json.data.issuer || "Sentinel IAM"})`);
-      } else {
-        setResolvedIdentity(null);
-      }
-    } catch {
-      setResolvedIdentity(null);
-    } finally {
-      setIsResolvingSecret(false);
-    }
-  };
-
-  // Secret key input validator & URI parser
-  const handleSecretKeyChange = (text: string) => {
-    // Detect otpauth:// URI pasted in the secret key field
-    if (text.trim().toLowerCase().startsWith("otpauth://")) {
-      const parsed = parseOtpAuthUri(text);
-      if (parsed) {
-        setSecretKey(parsed.secret);
-        if (parsed.accountName) setAccountName(parsed.accountName);
-        if (parsed.issuer) setAccountIssuer(parsed.issuer);
-        setManualValidationError(null);
-        setResolvedIdentity(
-          `${parsed.accountName || "Enrolled Account"}${parsed.issuer ? ` (${parsed.issuer})` : ""}`
-        );
-        return;
-      }
-    }
-
-    const clean = normalizeBase32Secret(text);
-    setSecretKey(clean);
-
-    if (clean.length > 0) {
-      if (!/^[A-Z2-7]+=*$/.test(clean)) {
-        setManualValidationError("Base32 keys must only contain letters A-Z and digits 2-7.");
-        setResolvedIdentity(null);
-      } else if (clean.length < 8) {
-        setManualValidationError("Base32 keys must be at least 8 characters long.");
-        setResolvedIdentity(null);
-      } else {
-        setManualValidationError(null);
-        if (resolveDebounceRef.current) {
-          clearTimeout(resolveDebounceRef.current);
-        }
-        resolveDebounceRef.current = setTimeout(() => {
-          resolveSecretIdentity(clean);
-        }, 500);
-      }
-    } else {
-      if (resolveDebounceRef.current) {
-        clearTimeout(resolveDebounceRef.current);
-      }
-      setManualValidationError(null);
-      setResolvedIdentity(null);
-    }
-  };
-
-  const handleAddAccount = async (name?: string, secret?: string, issuer?: string) => {
-    const cleanSecret = normalizeBase32Secret(secret || secretKey);
-    let cleanName = (name || accountName).trim();
-    let cleanIssuer = (issuer || accountIssuer).trim();
-
-    if (!cleanSecret) {
-      Alert.alert("Input Error", "Secret Key is required.");
-      return;
-    }
-
-    if (!/^[A-Z2-7]+=*$/.test(cleanSecret) || cleanSecret.length < 8) {
-      Alert.alert("Invalid Key", "Secret Key must be a valid Base32 string (A-Z, 2-7, min 8 characters).");
-      return;
-    }
-
-    if (accounts.some((acc) => normalizeBase32Secret(acc.secret) === cleanSecret)) {
-      Alert.alert("Duplicate Account", "This 2FA secret key is already enrolled in your vault.");
-      return;
-    }
-
-    // Auto-resolve identity from security gateway if name is not set
-    if (!cleanName) {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 4000);
-        const res = await fetch(
-          `${API_BASE_URL}/api/mfa/resolve-secret?secret=${encodeURIComponent(cleanSecret)}`,
-          { signal: controller.signal }
-        );
-        clearTimeout(timer);
-        const json = await res.json();
-        if (json.success && json.data) {
-          if (json.data.email) cleanName = json.data.email;
-          if (json.data.issuer && !cleanIssuer) cleanIssuer = json.data.issuer;
-        }
-      } catch {
-      }
-    }
-
-    if (!cleanName) {
-      cleanName = `Sentinel Account (${cleanSecret.slice(-4)})`;
-    }
-    if (!cleanIssuer) {
-      cleanIssuer = "Sentinel IAM";
-    }
-
-    const newAccount: TotpAccount = {
-      id: Date.now().toString(),
-      name: cleanName,
-      secret: cleanSecret,
-      issuer: cleanIssuer || undefined,
-      createdAt: Date.now(),
-    };
-
-    setAccounts((prev) => {
-      const updated = [newAccount, ...prev];
-      saveAccountsToVault(updated).catch(() => {});
-      return updated;
-    });
-    setAccountName("");
-    setAccountIssuer("");
-    setSecretKey("");
-    setResolvedIdentity(null);
-    setManualValidationError(null);
-    setShowScanner(false);
-    handleSelectTab("CODES");
-
-    recordMobileTelemetry({
-      actionType: "ENROLL_KEY_MANUAL",
-      details: `User enrolled 2FA key for ${cleanName}${cleanIssuer ? ` (${cleanIssuer})` : ""}`,
-      userEmail: cleanName,
-    });
-
-    recordAuditLog({
-      eventType: "ACCOUNT_PAIRED",
-      title: "Account Key Paired",
-      details: `Enrolled TOTP secret (${cleanIssuer || "Sentinel IAM"})`,
-      account: cleanName,
-    }).then((log) => setAuditLogs((prev) => [log, ...prev]));
-
-    Alert.alert("Account Paired", `Successfully enrolled 2FA for ${cleanName}`);
-  };
-
   const handleInitiateDelete = (account: TotpAccount, e?: any) => {
     e?.stopPropagation?.();
     setAccountToDelete(account);
@@ -1288,474 +1178,111 @@ export default function AuthenticatorScreen() {
     });
   };
 
-  const handleOpenScanner = async () => {
-    if (!permission?.granted) {
-      const res = await requestPermission();
-      if (!res.granted) {
-        Alert.alert(
-          "Camera Permission Required",
-          "Camera access is required to scan QR codes for pairing."
-        );
-        return;
-      }
-    }
-    scanLockRef.current = false;
-    setShowScanner(true);
-    recordMobileTelemetry({
-      actionType: "OPEN_SCANNER",
-      details: "User opened QR code camera scanner",
-    });
-  };
-
-  const handleBarcodeScanned = ({ data }: { data: string }) => {
-    if (!data || scanLockRef.current) return;
-    scanLockRef.current = true;
-
-    // Handle otpauth://totp/URI format
-    if (data.trim().toLowerCase().startsWith("otpauth://")) {
-      const parsed = parseOtpAuthUri(data);
-      if (parsed) {
-        const displayName = parsed.accountName || parsed.issuer || "Sentinel Account";
-        handleAddAccount(displayName, parsed.secret, parsed.issuer);
-        return;
-      }
-    }
-
-    // Direct Base32 key fallback: pass empty name so handleAddAccount can auto-resolve identity from backend
-    const cleanSecret = normalizeBase32Secret(data);
-    if (cleanSecret.length >= 8 && /^[A-Z2-7]+$/.test(cleanSecret)) {
-      handleAddAccount("", cleanSecret, "");
-    } else {
-      setShowScanner(false);
-      Alert.alert("Invalid QR Code", "Scanned code does not contain a valid Base32 2FA secret.");
-    }
-  };
-
   const progressPercent = Math.max(0, Math.min(100, (remainingSeconds / 30) * 100));
 
-  const renderPasscodesTab = () => (
-    visibleAccounts.length > 0 ? (
-      <FlatList
-        data={visibleAccounts}
-        keyExtractor={(item, index) => item.id || `${item.name}-${item.secret}-${index}`}
-        contentContainerStyle={styles.listContentWithDock}
-        showsVerticalScrollIndicator={false}
-        ListHeaderComponent={
-          <>
-            {clockDriftSeconds > 15 && (
-              <View style={styles.driftWarningBanner}>
-                <Text style={styles.driftWarningText}>
-                  CLOCK DRIFT DETECTED ({clockDriftSeconds}s): TOTP codes may be rejected. Enable automatic network time in device settings.
-                </Text>
-              </View>
-            )}
-            {pendingChallenge && isChallengeMinimized && (
-              <TouchableOpacity
-                style={styles.minimizedChallengeBanner}
-                onPress={() => setIsChallengeMinimized(false)}
-              >
-                <Text style={styles.minimizedChallengeText}>
-                  PENDING SIGN-IN REQUEST FOR {pendingChallenge.email.toUpperCase()} — TAP TO REVIEW
-                </Text>
-              </TouchableOpacity>
-            )}
-          </>
-        }
-        renderItem={({ item }) => {
-          let code = "------";
-          try {
-            code = generateTotp(item.secret);
-          } catch {
-            code = "------";
-          }
-          const formattedCode =
-            code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code;
-          const isCopied = copiedCodeId === item.id;
+  const formatServerTime = (value: string | null) => {
+    if (!value) return "unknown";
+    return value.replace("T", " ").slice(0, 16);
+  };
 
-          return (
-            <TouchableOpacity
-              activeOpacity={0.88}
-              style={[styles.accountCard, isCopied && styles.accountCardCopied]}
-              onPress={() => handleCopyCode(item.id, code)}
-            >
-              {/* Header: Issuer + Algorithm badge */}
-              <View style={styles.accountTopRow}>
-                <View style={styles.accountIdentityGroup}>
-                  <Text style={styles.accountName} numberOfLines={1}>
-                    {item.name}
-                  </Text>
-                  {item.issuer && (
-                    <View style={styles.issuerBadge}>
-                      <Text style={styles.issuerBadgeText}>{item.issuer.toUpperCase()}</Text>
-                    </View>
-                  )}
-                  {(item.status === "REVOKED" || item.status === "UNLINKED") && (
-                    <View style={styles.revokedBadge}>
-                      <Text style={styles.revokedBadgeText}>
-                        {item.status === "REVOKED" ? "DEVICE UNBOUND" : "MFA DISABLED"}
-                      </Text>
-                    </View>
-                  )}
-                </View>
-                <View style={styles.protocolBadge}>
-                  <Text style={styles.protocolBadgeText}>SHA-1 / 30S</Text>
-                </View>
-              </View>
-
-              {/* Middle: Large Monospace Passcode & Quick Action */}
-              <View style={styles.tokenRow}>
-                <Text style={styles.totpToken}>{formattedCode}</Text>
-                <View style={[styles.copyPill, isCopied && styles.copyPillActive]}>
-                  <Text style={[styles.copyPillText, isCopied && styles.copyPillTextActive]}>
-                    {isCopied ? "COPIED" : "TAP TO COPY"}
-                  </Text>
-                </View>
-              </View>
-
-              {/* Footer: Per-Card Synchronized Progress Line & Remaining Seconds */}
-              <View style={styles.cardProgressRow}>
-                <View style={styles.cardProgressTrack}>
-                  <View style={[styles.cardProgressBar, { width: `${progressPercent}%` }]} />
-                </View>
-                <Text style={styles.cardSecondsText}>{remainingSeconds}s</Text>
-              </View>
-
-              {/* Bottom Utility Row */}
-              <View style={styles.cardUtilityRow}>
-                <Text style={styles.secretHintText} numberOfLines={1}>
-                  KEY: {item.secret.slice(0, 4)}••••••••{item.secret.slice(-4)}
-                </Text>
-                <View style={styles.cardActionsGroup}>
-                  <TouchableOpacity
-                    style={styles.cardActivityBtn}
-                    onPress={(e) => {
-                      e?.stopPropagation?.();
-                      handleOpenAccountActivity(item);
-                    }}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    accessibilityLabel={`Activity for ${item.name}`}
-                  >
-                    <Text style={styles.cardActivityBtnText}>ACTIVITY</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.cardDeleteBtn}
-                    onPress={(e) => handleInitiateDelete(item, e)}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    accessibilityLabel={`Remove ${item.name}`}
-                  >
-                    <Text style={styles.cardDeleteBtnText}>UNBIND</Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-            </TouchableOpacity>
-          );
-        }}
-      />
-    ) : (
-      <ScrollView
-        style={styles.pageContentFlex}
-        contentContainerStyle={styles.onboardingContainer}
-        showsVerticalScrollIndicator={false}
-      >
-        <View style={styles.welcomeCard}>
-          <View style={styles.welcomeIconShield} />
-          <Text style={styles.welcomeTitle}>SENTINEL AUTHENTICATOR</Text>
-          <Text style={styles.welcomeDescription}>
-            Enterprise-grade Identity and Multi-Factor Authentication. Your device functions as a physical possession factor protected by hardware Keystore cryptography.
-          </Text>
-
-          <View style={styles.welcomeActionsGroup}>
-            <TouchableOpacity
-              style={styles.welcomePrimaryBtn}
-              onPress={() => handleSelectTab("PAIR")}
-            >
-              <Text style={styles.welcomePrimaryBtnText}>+ PAIR ACCOUNT KEY</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.welcomePortalBtn}
-              onPress={() => openPortalUrl(PORTAL_URL)}
-            >
-              <Text style={styles.welcomePortalBtnText}>OPEN SENTINEL WEB PORTAL</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        <View style={styles.instructionCard}>
-          <Text style={styles.instructionHeading}>SETUP INSTRUCTIONS</Text>
-          <Text style={styles.instructionStep}>
-            1. Log in to the Sentinel Web Portal at web-beta-orcin-33.vercel.app.
-          </Text>
-          <Text style={styles.instructionStep}>
-            2. Go to your User Dashboard and select "Pair Mobile Authenticator".
-          </Text>
-          <Text style={styles.instructionStep}>
-            3. Tap "+ PAIR KEY" in the bottom dock and scan your enrollment QR code.
-          </Text>
-        </View>
-      </ScrollView>
-    )
-  );
-
-  const renderPairKeyTab = () => (
+  const renderDevicesTab = () => (
     <ScrollView
       style={styles.pageContentFlex}
       contentContainerStyle={styles.scrollPaddingWithDock}
       showsVerticalScrollIndicator={false}
     >
-      <View style={styles.enrollmentCard}>
-        <View style={styles.enrollmentHeader}>
-          <Text style={styles.enrollmentTitle}>ENROLL 2FA KEY</Text>
-          <View style={styles.segmentContainer}>
-            <TouchableOpacity
-              style={[styles.segmentTab, enrollmentTab === "SCAN" && styles.segmentTabActive]}
-              onPress={() => setEnrollmentTab("SCAN")}
-            >
-              <Text
-                style={[
-                  styles.segmentTabText,
-                  enrollmentTab === "SCAN" && styles.segmentTabTextActive,
-                ]}
-              >
-                SCAN QR
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.segmentTab, enrollmentTab === "MANUAL" && styles.segmentTabActive]}
-              onPress={() => setEnrollmentTab("MANUAL")}
-            >
-              <Text
-                style={[
-                  styles.segmentTabText,
-                  enrollmentTab === "MANUAL" && styles.segmentTabTextActive,
-                ]}
-              >
-                MANUAL
-              </Text>
-            </TouchableOpacity>
-          </View>
+      <View style={styles.securitySectionCard}>
+        <View style={styles.auditHeaderRow}>
+          <Text style={styles.securitySectionTitle}>MY DEVICES</Text>
+          <TouchableOpacity style={styles.pinChangeButton} onPress={loadBoundDevices}>
+            <Text style={styles.pinChangeButtonText}>{devicesLoading ? "LOADING..." : "REFRESH"}</Text>
+          </TouchableOpacity>
         </View>
+        <Text style={styles.securitySectionSubtitle}>
+          {activeSessionUser
+            ? `Phones that can approve sign-ins for ${activeSessionUser.email}.`
+            : "Sign in to see your devices."}
+        </Text>
 
-        {enrollmentTab === "SCAN" ? (
-          <View>
-            <Text style={styles.modeDescriptionText}>
-              Scan an enrollment QR code directly from the Sentinel Web Portal to automatically pair via the otpauth standard.
-            </Text>
-            <TouchableOpacity style={styles.primaryScanButton} onPress={handleOpenScanner}>
-              <Text style={styles.primaryScanButtonText}>LAUNCH CAMERA SCANNER</Text>
-            </TouchableOpacity>
-          </View>
+        {devicesError && (
+          <Text style={{ color: themeColors.danger, fontSize: 11, marginBottom: 8 }}>{devicesError}</Text>
+        )}
+
+        {boundDevices.length === 0 ? (
+          <Text style={styles.emptyAuditText}>
+            {devicesLoading ? "Loading devices..." : "No devices linked yet."}
+          </Text>
         ) : (
-          <View>
-            <Text style={styles.modeDescriptionText}>
-              Paste your Base32 pairing key from Sentinel IAM. Account identity and company are resolved automatically.
-            </Text>
-
-            <TextInput
-              style={[
-                styles.inputField,
-                manualValidationError ? styles.inputFieldError : null,
-              ]}
-              placeholder="Base32 Secret Key (e.g. IUMWBTWCDVSRBL...)"
-              placeholderTextColor="#64748b"
-              value={secretKey}
-              onChangeText={handleSecretKeyChange}
-              autoCapitalize="characters"
-              autoCorrect={false}
-            />
-
-            {isResolvingSecret && (
-              <View style={styles.resolvingBox}>
-                <Text style={styles.resolvingText}>Resolving identity from security gateway...</Text>
+          boundDevices.map((d) => {
+            const isThisDevice = deviceUuid !== null && d.deviceUuid === deviceUuid;
+            const confirming = confirmRemoveUuid === d.deviceUuid;
+            const removing = removingDeviceUuid === d.deviceUuid;
+            return (
+              <View
+                key={d.deviceUuid}
+                style={{ paddingVertical: 10, borderTopWidth: 1, borderTopColor: themeColors.borderSubtle }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                  <View style={{ flex: 1, paddingRight: 8 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
+                      <Text
+                        style={{ color: themeColors.textPrimary, fontSize: 13, fontWeight: "700", marginRight: 6 }}
+                        numberOfLines={1}
+                      >
+                        {d.deviceName || "Unnamed device"}
+                      </Text>
+                      {isThisDevice && (
+                        <View style={styles.issuerBadge}>
+                          <Text style={styles.issuerBadgeText}>THIS DEVICE</Text>
+                        </View>
+                      )}
+                    </View>
+                    <Text style={{ color: themeColors.textMuted, fontSize: 11, marginTop: 2 }}>
+                      {(d.platform || "unknown").toUpperCase()} | Last seen {formatServerTime(d.lastSeenAt)}
+                    </Text>
+                  </View>
+                  {!confirming && (
+                    <TouchableOpacity
+                      style={styles.cardDeleteBtn}
+                      onPress={() => setConfirmRemoveUuid(d.deviceUuid)}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    >
+                      <Text style={styles.cardDeleteBtnText}>REMOVE</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+                {confirming && (
+                  <View style={{ flexDirection: "row", alignItems: "center", marginTop: 8 }}>
+                    <Text style={{ flex: 1, color: themeColors.textSecondary, fontSize: 11, paddingRight: 8 }}>
+                      {isThisDevice
+                        ? "Remove this phone? It will stop getting sign-in requests."
+                        : "Remove this device?"}
+                    </Text>
+                    <TouchableOpacity
+                      style={[styles.cardDeleteBtn, { marginRight: 8 }]}
+                      disabled={removing}
+                      onPress={() => handleRemoveBoundDevice(d)}
+                    >
+                      <Text style={styles.cardDeleteBtnText}>{removing ? "REMOVING..." : "YES, REMOVE"}</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={styles.cardActivityBtn} onPress={() => setConfirmRemoveUuid(null)}>
+                      <Text style={styles.cardActivityBtnText}>CANCEL</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
               </View>
-            )}
-
-            {resolvedIdentity && (
-              <View style={styles.resolvedIdentityBox}>
-                <Text style={styles.resolvedIdentityText}>Account Identified: {resolvedIdentity}</Text>
-              </View>
-            )}
-
-            {manualValidationError && (
-              <View style={styles.validationErrorBox}>
-                <Text style={styles.validationErrorText}>{manualValidationError}</Text>
-              </View>
-            )}
-
-            <TextInput
-              style={styles.inputField}
-              placeholder="Account Email (Auto-detected)"
-              placeholderTextColor="#64748b"
-              value={accountName}
-              onChangeText={setAccountName}
-              autoCapitalize="none"
-              autoCorrect={false}
-            />
-            <TextInput
-              style={styles.inputField}
-              placeholder="Issuer Organization (Auto-detected)"
-              placeholderTextColor="#64748b"
-              value={accountIssuer}
-              onChangeText={setAccountIssuer}
-              autoCapitalize="words"
-              autoCorrect={false}
-            />
-
-            <TouchableOpacity
-              style={styles.addKeyButton}
-              onPress={() => handleAddAccount()}
-            >
-              <Text style={styles.addKeyButtonText}>ENROLL ACCOUNT KEY</Text>
-            </TouchableOpacity>
-          </View>
+            );
+          })
         )}
       </View>
     </ScrollView>
   );
 
-  const renderSystemTab = () => (
-    <ScrollView
-      style={styles.pageContentFlex}
-      contentContainerStyle={styles.scrollPaddingWithDock}
-      showsVerticalScrollIndicator={false}
-    >
-      <View style={styles.securitySectionCard}>
-        <Text style={styles.securitySectionTitle}>SECURITY HARDWARE DIAGNOSTICS</Text>
-
-        <View style={styles.securityDetailRow}>
-          <Text style={styles.securityDetailLabel}>Hardware Keystore Enclave</Text>
-          <Text style={[styles.securityDetailValue, { color: isHardwareVault ? "#54f4fc" : "#94a3b8" }]}>
-            {isHardwareVault ? "HARDWARE-BACKED (AES-256)" : "PERSISTENT STORAGE"}
-          </Text>
-        </View>
-
-        <View style={styles.securityDetailRow}>
-          <Text style={styles.securityDetailLabel}>Biometric Sensor</Text>
-          <Text style={[styles.securityDetailValue, { color: hasBiometricHardware ? "#10b981" : "#94a3b8" }]}>
-            {hasBiometricHardware ? `${biometricTypeLabel} DETECTED` : "NOT AVAILABLE"}
-          </Text>
-        </View>
-
-        <View style={styles.securityDetailRow}>
-          <Text style={styles.securityDetailLabel}>Biometric Enrollment</Text>
-          <Text style={[styles.securityDetailValue, { color: biometricEnrolled ? "#10b981" : "#f59e0b" }]}>
-            {biometricEnrolled ? "ENROLLED ON OS" : "NOT ENROLLED"}
-          </Text>
-        </View>
-
-        <View style={styles.securityDetailRow}>
-          <Text style={styles.securityDetailLabel}>Push Verification Channel</Text>
-          <Text style={[styles.securityDetailValue, { color: pushToken ? "#54f4fc" : "#94a3b8" }]}>
-            {pushToken ? "FCM ACTIVE" : "LOCAL MODE"}
-          </Text>
-        </View>
-
-        <View style={styles.securityDetailRow}>
-          <Text style={styles.securityDetailLabel}>Master Security PIN</Text>
-          <Text style={[styles.securityDetailValue, { color: masterPin ? "#10b981" : "#f59e0b" }]}>
-            {masterPin ? "CONFIGURED (HASHED)" : "MANDATORY SETUP"}
-          </Text>
-        </View>
-
-        <View style={styles.securityDetailRow}>
-          <Text style={styles.securityDetailLabel}>Device Identity</Text>
-          <Text style={[styles.securityDetailValue, { color: "#54f4fc" }]} numberOfLines={1}>
-            {deviceLabel} ({deviceUuid ? deviceUuid.slice(0, 12) : "INIT"})
-          </Text>
-        </View>
-      </View>
-
-      <View style={styles.securitySectionCard}>
-        <Text style={styles.securitySectionTitle}>ACCESS PROTECTION POLICY</Text>
-        <Text style={styles.securitySectionSubtitle}>
-          Require biometric authentication or device PIN whenever opening the app.
-        </Text>
-
-        <TouchableOpacity style={styles.biometricSwitchButton} onPress={handleToggleBiometrics}>
-          <View style={styles.switchInfo}>
-            <Text style={styles.switchTitle}>
-              {requireBiometrics ? `Enforce ${biometricTypeLabel} App Lock` : "Direct App Access"}
-            </Text>
-            <Text style={styles.switchDesc}>
-              {requireBiometrics
-                ? "Full-screen device authentication gate is required on app launch."
-                : "Application opens directly into passcodes view."}
-            </Text>
-          </View>
-          <View style={[styles.switchPill, requireBiometrics && styles.switchPillActive]}>
-            <Text style={[styles.switchPillText, requireBiometrics && styles.switchPillTextActive]}>
-              {requireBiometrics ? "ENABLED" : "OFF"}
-            </Text>
-          </View>
-        </TouchableOpacity>
-
-        <View style={styles.policyDivider} />
-
-        <View style={styles.pinConfigRow}>
-          <View style={styles.switchInfo}>
-            <Text style={styles.switchTitle}>Master Security PIN</Text>
-            <Text style={styles.switchDesc}>
-              {masterPin
-                ? "Configured fallback security PIN for devices without native biometrics."
-                : "Required fallback security PIN. Must be set up to use app."}
-            </Text>
-          </View>
-          <TouchableOpacity style={styles.pinChangeButton} onPress={handleStartPinChange}>
-            <Text style={styles.pinChangeButtonText}>
-              {masterPin ? "CHANGE PIN" : "SET PIN"}
-            </Text>
-          </TouchableOpacity>
-        </View>
-
-        <View style={styles.policyDivider} />
-
-        <View style={styles.pinConfigRow}>
-          <View style={styles.switchInfo}>
-            <Text style={styles.switchTitle}>Push Alert &amp; Sound Channel</Text>
-            <Text style={styles.switchDesc}>
-              {notificationPermissionGranted
-                ? "Notifications enabled on mfa-alerts channel with default sound."
-                : "Tap Test Alert to grant permission and verify notification sound."}
-            </Text>
-          </View>
-          <TouchableOpacity
-            style={styles.pinChangeButton}
-            onPress={async () => {
-              try {
-                const perm = await Notifications.getPermissionsAsync();
-                let allowed = perm.status === "granted";
-                if (!allowed) {
-                  const req = await Notifications.requestPermissionsAsync();
-                  allowed = req.status === "granted";
-                }
-                setNotificationPermissionGranted(allowed);
-                if (!allowed) {
-                  Alert.alert("Permission Required", "Please allow notifications in device settings to hear MFA challenge alerts.");
-                  return;
-                }
-                Vibration.vibrate([0, 250, 150, 250]);
-                await Notifications.scheduleNotificationAsync({
-                  content: {
-                    title: "Sentinel Alert Sound Test",
-                    body: "Notifications and sound are active on mfa-alerts.",
-                    sound: "default",
-                  },
-                  trigger: Platform.OS === "android" ? { channelId: "mfa-alerts" } : null,
-                });
-              } catch {
-                Alert.alert("Notification Test", "Unable to trigger test notification on this device.");
-              }
-            }}
-          >
-            <Text style={styles.pinChangeButtonText}>TEST ALERT</Text>
-          </TouchableOpacity>
-        </View>
-      </View>
-
-      {/* Per-Account Server Activity Logs (Password changes, Logins, Device & IP) */}
+  const renderLogsFooter = () => (
+    <View style={{ marginTop: 6 }}>
       <View style={styles.securitySectionCard}>
         <View style={styles.auditHeaderRow}>
-          <Text style={styles.securitySectionTitle}>ACCOUNT ACTIVITY LOGS</Text>
+          <Text style={styles.securitySectionTitle}>ACTIVITY</Text>
           <TouchableOpacity
             style={styles.pinChangeButton}
             onPress={() => loadPersonalLogsForAccount(activeSessionUser)}
@@ -1767,8 +1294,8 @@ export default function AuthenticatorScreen() {
         </View>
         <Text style={styles.securitySectionSubtitle}>
           {activeSessionUser
-            ? `Server activity for ${activeSessionUser.email} — logins, password changes, device info, and IP addresses.`
-            : "Sign in to view your account activity logs."}
+            ? `Recent sign-ins and changes for ${activeSessionUser.email}.`
+            : "Sign in to see activity."}
         </Text>
 
         {personalLogsError && (
@@ -1797,19 +1324,18 @@ export default function AuthenticatorScreen() {
           </View>
         ) : (
           <Text style={styles.emptyAuditText}>
-            {personalLogsLoading ? "Loading account activity..." : "No server activity records found for this account."}
+            {personalLogsLoading ? "Loading account activity..." : "No activity yet."}
           </Text>
         )}
       </View>
 
-      {/* Security Audit & Login Logs (Immutable Local Trail) */}
+      {/* Local log for this phone */}
       <View style={styles.securitySectionCard}>
         <View style={styles.auditHeaderRow}>
-          <Text style={styles.securitySectionTitle}>SECURITY AUDIT & LOGIN LOGS</Text>
-          <Text style={styles.immutableBadgeText}>IMMUTABLE</Text>
+          <Text style={styles.securitySectionTitle}>ON THIS PHONE</Text>
         </View>
         <Text style={styles.securitySectionSubtitle}>
-          Encrypted local audit timeline of login approvals, device bindings, and security state changes. Tap ACTIVITY on any account card for full server logs.
+          Sign-in approvals, denials and lock events on this phone.
         </Text>
 
         {auditLogs.length > 0 ? (
@@ -1863,18 +1389,341 @@ export default function AuthenticatorScreen() {
           </View>
         ) : (
           <View style={styles.emptyAuditBox}>
-            <Text style={styles.emptyAuditText}>No audit activity recorded yet.</Text>
+            <Text style={styles.emptyAuditText}>Nothing yet.</Text>
           </View>
+        )}
+      </View>
+    </View>
+  );
+
+  const renderSecretKeyTab = () => (
+    <FlatList
+      data={visibleAccounts}
+      keyExtractor={(item, index) => item.id || `${item.name}-${item.secret}-${index}`}
+      contentContainerStyle={styles.listContentWithDock}
+      showsVerticalScrollIndicator={false}
+      ListHeaderComponent={
+        <>
+          {clockDriftSeconds > 15 && (
+            <View style={styles.driftWarningBanner}>
+              <Text style={styles.driftWarningText}>
+                CLOCK DRIFT DETECTED ({clockDriftSeconds}s): TOTP codes may be rejected. Enable automatic network time in device settings.
+              </Text>
+            </View>
+          )}
+          {pendingChallenge && isChallengeMinimized && (
+            <TouchableOpacity
+              style={styles.minimizedChallengeBanner}
+              onPress={() => setIsChallengeMinimized(false)}
+            >
+              <Text style={styles.minimizedChallengeText}>
+                PENDING SIGN-IN REQUEST FOR {pendingChallenge.email.toUpperCase()} — TAP TO REVIEW
+              </Text>
+            </TouchableOpacity>
+          )}
+        </>
+      }
+      renderItem={({ item }) => {
+        let code = "------";
+        try {
+          code = generateTotp(item.secret);
+        } catch {
+          code = "------";
+        }
+        const formattedCode =
+          code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code;
+        const isCopied = copiedCodeId === item.id;
+
+        return (
+          <TouchableOpacity
+            activeOpacity={0.88}
+            style={[styles.accountCard, isCopied && styles.accountCardCopied]}
+            onPress={() => handleCopyCode(item.id, code)}
+          >
+            {/* Header: Issuer + Algorithm badge */}
+            <View style={styles.accountTopRow}>
+              <View style={styles.accountIdentityGroup}>
+                <Text style={styles.accountName} numberOfLines={1}>
+                  {item.name}
+                </Text>
+                {item.issuer && (
+                  <View style={styles.issuerBadge}>
+                    <Text style={styles.issuerBadgeText}>{item.issuer.toUpperCase()}</Text>
+                  </View>
+                )}
+                {(item.status === "REVOKED" || item.status === "UNLINKED") && (
+                  <View style={styles.revokedBadge}>
+                    <Text style={styles.revokedBadgeText}>
+                      {item.status === "REVOKED" ? "DEVICE UNBOUND" : "MFA DISABLED"}
+                    </Text>
+                  </View>
+                )}
+              </View>
+              <View style={styles.protocolBadge}>
+                <Text style={styles.protocolBadgeText}>SHA-1 / 30S</Text>
+              </View>
+            </View>
+
+            {/* Middle: Large Monospace Passcode & Quick Action */}
+            <View style={styles.tokenRow}>
+              <Text style={styles.totpToken}>{formattedCode}</Text>
+              <View style={[styles.copyPill, isCopied && styles.copyPillActive]}>
+                <Text style={[styles.copyPillText, isCopied && styles.copyPillTextActive]}>
+                  {isCopied ? "COPIED" : "TAP TO COPY"}
+                </Text>
+              </View>
+            </View>
+
+            {/* Footer: Per-Card Synchronized Progress Line & Remaining Seconds */}
+            <View style={styles.cardProgressRow}>
+              <View style={styles.cardProgressTrack}>
+                <View style={[styles.cardProgressBar, { width: `${progressPercent}%` }]} />
+              </View>
+              <Text style={styles.cardSecondsText}>{remainingSeconds}s</Text>
+            </View>
+
+            {/* Bottom Utility Row */}
+            <View style={styles.cardUtilityRow}>
+              <Text style={styles.secretHintText} numberOfLines={1}>
+                KEY: {item.secret.slice(0, 4)}••••••••{item.secret.slice(-4)}
+              </Text>
+              <View style={styles.cardActionsGroup}>
+                <TouchableOpacity
+                  style={styles.cardActivityBtn}
+                  onPress={(e) => {
+                    e?.stopPropagation?.();
+                    handleOpenAccountActivity(item);
+                  }}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  accessibilityLabel={`Activity for ${item.name}`}
+                >
+                  <Text style={styles.cardActivityBtnText}>ACTIVITY</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.cardDeleteBtn}
+                  onPress={(e) => handleInitiateDelete(item, e)}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  accessibilityLabel={`Remove ${item.name}`}
+                >
+                  <Text style={styles.cardDeleteBtnText}>UNBIND</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </TouchableOpacity>
+        );
+      }}
+      ListEmptyComponent={
+        <View style={styles.securitySectionCard}>
+          <Text style={styles.securitySectionTitle}>NO KEY YET</Text>
+          <Text style={styles.securitySectionSubtitle}>
+            {activeSessionUser
+              ? `Turn on MFA for ${activeSessionUser.email} in the Web Portal, then sign out and sign in again. Your key is added automatically.`
+              : "Sign in to get your key."}
+          </Text>
+          <TouchableOpacity style={styles.resourceButton} onPress={() => openPortalUrl(PORTAL_URL)}>
+            <Text style={styles.resourceButtonText}>OPEN WEB PORTAL</Text>
+          </TouchableOpacity>
+        </View>
+      }
+      ListFooterComponent={renderLogsFooter()}
+    />
+  );
+
+  const renderProfileTab = () => (
+    <ScrollView
+      style={styles.pageContentFlex}
+      contentContainerStyle={styles.scrollPaddingWithDock}
+      showsVerticalScrollIndicator={false}
+    >
+      <View style={styles.securitySectionCard}>
+        <Text style={styles.securitySectionTitle}>ACCOUNT</Text>
+        {activeSessionUser ? (
+          <>
+            <Text style={{ color: themeColors.textPrimary, fontSize: 16, fontWeight: "800" }}>
+              {activeSessionUser.fullName || activeSessionUser.email}
+            </Text>
+            {activeSessionUser.fullName ? (
+              <Text style={{ color: themeColors.textMuted, fontSize: 12, marginTop: 2 }}>{activeSessionUser.email}</Text>
+            ) : null}
+            {activeSessionUser.company ? (
+              <Text style={{ color: themeColors.textMuted, fontSize: 12, marginTop: 2 }}>{activeSessionUser.company}</Text>
+            ) : null}
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
+              {signedInAccounts.length > 1 && (
+                <TouchableOpacity style={styles.pinChangeButton} onPress={() => setShowAccountSwitcherModal(true)}>
+                  <Text style={styles.pinChangeButtonText}>SWITCH ACCOUNT</Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity
+                style={styles.pinChangeButton}
+                onPress={() => {
+                  setLoginError(null);
+                  setShowAccountLoginModal(true);
+                }}
+              >
+                <Text style={styles.pinChangeButtonText}>+ ADD ACCOUNT</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.cardDeleteBtn} onPress={handleSignOutActive}>
+                <Text style={styles.cardDeleteBtnText}>SIGN OUT</Text>
+              </TouchableOpacity>
+            </View>
+          </>
+        ) : (
+          <Text style={styles.securitySectionSubtitle}>Not signed in.</Text>
         )}
       </View>
 
       <View style={styles.securitySectionCard}>
-        <Text style={styles.securitySectionTitle}>ENTERPRISE RESOURCES</Text>
-        <TouchableOpacity
-          style={styles.resourceButton}
-          onPress={() => openPortalUrl(PORTAL_URL)}
-        >
-          <Text style={styles.resourceButtonText}>VISIT SENTINEL WEB PORTAL</Text>
+        <Text style={styles.securitySectionTitle}>APP LOCK</Text>
+        <TouchableOpacity style={styles.biometricSwitchButton} onPress={handleToggleBiometrics}>
+          <View style={styles.switchInfo}>
+            <Text style={styles.switchTitle}>
+              {requireBiometrics ? "Lock app on open" : "Open without lock"}
+            </Text>
+            <Text style={styles.switchDesc}>
+              {requireBiometrics
+                ? "Ask for fingerprint or PIN when opening the app."
+                : "The app opens straight to your codes."}
+            </Text>
+          </View>
+          <View style={[styles.switchPill, requireBiometrics && styles.switchPillActive]}>
+            <Text style={[styles.switchPillText, requireBiometrics && styles.switchPillTextActive]}>
+              {requireBiometrics ? "ENABLED" : "OFF"}
+            </Text>
+          </View>
+        </TouchableOpacity>
+
+        <View style={styles.policyDivider} />
+
+        <View style={styles.pinConfigRow}>
+          <View style={styles.switchInfo}>
+            <Text style={styles.switchTitle}>PIN</Text>
+            <Text style={styles.switchDesc}>
+              {masterPin
+                ? "Used to unlock the app when fingerprint is not available."
+                : "Set a PIN to unlock the app."}
+            </Text>
+          </View>
+          <TouchableOpacity style={styles.pinChangeButton} onPress={handleStartPinChange}>
+            <Text style={styles.pinChangeButtonText}>
+              {masterPin ? "CHANGE PIN" : "SET PIN"}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      <View style={styles.securitySectionCard}>
+        <Text style={styles.securitySectionTitle}>PREFERENCES</Text>
+        <View style={styles.pinConfigRow}>
+          <View style={styles.switchInfo}>
+            <Text style={styles.switchTitle}>Theme</Text>
+            <Text style={styles.switchDesc}>{themeMode === "dark" ? "Dark mode is on." : "Light mode is on."}</Text>
+          </View>
+          <TouchableOpacity style={styles.pinChangeButton} onPress={handleToggleTheme}>
+            <Text style={styles.pinChangeButtonText}>{themeMode === "dark" ? "LIGHT" : "DARK"}</Text>
+          </TouchableOpacity>
+        </View>
+
+        <View style={styles.policyDivider} />
+
+        <View style={styles.pinConfigRow}>
+          <View style={styles.switchInfo}>
+            <Text style={styles.switchTitle}>Notifications</Text>
+            <Text style={styles.switchDesc}>
+              {notificationPermissionGranted
+                ? "Sign-in requests will ring and vibrate."
+                : "Tap TEST ALERT to allow notifications."}
+            </Text>
+          </View>
+          <TouchableOpacity
+            style={styles.pinChangeButton}
+            onPress={async () => {
+              try {
+                const perm = await Notifications.getPermissionsAsync();
+                let allowed = perm.status === "granted";
+                if (!allowed) {
+                  const req = await Notifications.requestPermissionsAsync();
+                  allowed = req.status === "granted";
+                }
+                setNotificationPermissionGranted(allowed);
+                if (!allowed) {
+                  Alert.alert("Permission Required", "Please allow notifications in device settings to hear MFA challenge alerts.");
+                  return;
+                }
+                Vibration.vibrate([0, 250, 150, 250]);
+                await Notifications.scheduleNotificationAsync({
+                  content: {
+                    title: "Sentinel Alert Sound Test",
+                    body: "Notifications and sound are active on mfa-alerts.",
+                    sound: "default",
+                  },
+                  trigger: Platform.OS === "android" ? { channelId: "mfa-alerts" } : null,
+                });
+              } catch {
+                Alert.alert("Notification Test", "Unable to trigger test notification on this device.");
+              }
+            }}
+          >
+            <Text style={styles.pinChangeButtonText}>TEST ALERT</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      <View style={styles.securitySectionCard}>
+        <TouchableOpacity style={styles.auditHeaderRow} onPress={() => setShowDeviceDetails((prev) => !prev)}>
+          <Text style={styles.securitySectionTitle}>DEVICE DETAILS</Text>
+          <Text style={styles.pinChangeButtonText}>{showDeviceDetails ? "HIDE" : "SHOW"}</Text>
+        </TouchableOpacity>
+        {showDeviceDetails && (
+          <>
+          <View style={styles.securityDetailRow}>
+            <Text style={styles.securityDetailLabel}>Key storage</Text>
+            <Text style={[styles.securityDetailValue, { color: isHardwareVault ? "#54f4fc" : "#94a3b8" }]}>
+              {isHardwareVault ? "SECURE HARDWARE" : "APP STORAGE"}
+            </Text>
+          </View>
+
+          <View style={styles.securityDetailRow}>
+            <Text style={styles.securityDetailLabel}>Biometric Sensor</Text>
+            <Text style={[styles.securityDetailValue, { color: hasBiometricHardware ? "#10b981" : "#94a3b8" }]}>
+              {hasBiometricHardware ? `${biometricTypeLabel} DETECTED` : "NOT AVAILABLE"}
+            </Text>
+          </View>
+
+          <View style={styles.securityDetailRow}>
+            <Text style={styles.securityDetailLabel}>Biometric Enrollment</Text>
+            <Text style={[styles.securityDetailValue, { color: biometricEnrolled ? "#10b981" : "#f59e0b" }]}>
+              {biometricEnrolled ? "ENROLLED ON OS" : "NOT ENROLLED"}
+            </Text>
+          </View>
+
+          <View style={styles.securityDetailRow}>
+            <Text style={styles.securityDetailLabel}>Push notifications</Text>
+            <Text style={[styles.securityDetailValue, { color: pushToken ? "#54f4fc" : "#94a3b8" }]}>
+              {pushToken ? "ON" : "OFF"}
+            </Text>
+          </View>
+
+          <View style={styles.securityDetailRow}>
+            <Text style={styles.securityDetailLabel}>PIN</Text>
+            <Text style={[styles.securityDetailValue, { color: masterPin ? "#10b981" : "#f59e0b" }]}>
+              {masterPin ? "SET" : "NOT SET"}
+            </Text>
+          </View>
+
+          <View style={styles.securityDetailRow}>
+            <Text style={styles.securityDetailLabel}>Device ID</Text>
+            <Text style={[styles.securityDetailValue, { color: "#54f4fc" }]} numberOfLines={1}>
+              {deviceLabel} ({deviceUuid ? deviceUuid.slice(0, 12) : "INIT"})
+            </Text>
+          </View>
+          </>
+        )}
+      </View>
+
+      <View style={styles.securitySectionCard}>
+        <TouchableOpacity style={styles.resourceButton} onPress={() => openPortalUrl(PORTAL_URL)}>
+          <Text style={styles.resourceButtonText}>OPEN WEB PORTAL</Text>
         </TouchableOpacity>
       </View>
     </ScrollView>
@@ -1896,10 +1745,37 @@ export default function AuthenticatorScreen() {
                 <View style={styles.setupDot} />
                 <Text style={styles.setupBadgeText}>MANDATORY SECURITY ENROLLMENT</Text>
               </View>
-              <Text style={styles.lockTitle}>Set Master Security PIN</Text>
+              <Text style={styles.lockTitle}>Set a PIN</Text>
               <Text style={styles.lockSubtitle}>
-                Native biometrics not available. Configure a 4 to 8 digit Master PIN to protect your TOTP credentials and authorization challenges.
+                Pick a 4 to 8 digit PIN. You will use it to unlock the app.
               </Text>
+              {activeSessionUser && (
+                <View
+                  style={{
+                    width: "100%",
+                    borderWidth: 1,
+                    borderColor: themeColors.borderSubtle,
+                    backgroundColor: themeColors.bgElevated,
+                    borderRadius: 8,
+                    paddingVertical: 10,
+                    paddingHorizontal: 12,
+                    marginBottom: 16,
+                    alignItems: "center",
+                  }}
+                >
+                  <Text style={{ color: themeColors.textMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.8 }}>
+                    SIGNED IN AS
+                  </Text>
+                  <Text style={{ color: themeColors.textPrimary, fontSize: 14, fontWeight: "700", marginTop: 2 }} numberOfLines={1}>
+                    {activeSessionUser.fullName || activeSessionUser.email}
+                  </Text>
+                  {activeSessionUser.fullName ? (
+                    <Text style={{ color: themeColors.textMuted, fontSize: 12, marginTop: 1 }} numberOfLines={1}>
+                      {activeSessionUser.email}
+                    </Text>
+                  ) : null}
+                </View>
+              )}
 
               {pinErrorMessage && (
                 <View style={styles.pinErrorBanner}>
@@ -1965,9 +1841,34 @@ export default function AuthenticatorScreen() {
               <Text style={styles.lockBadgeText}>SECURE DEVICE LOCK</Text>
             </View>
             <Text style={styles.lockTitle}>Sentinel Authenticator</Text>
-            <Text style={styles.lockSubtitle}>
-              Authentication required to access enterprise TOTP passcodes and verification tools.
-            </Text>
+            <Text style={styles.lockSubtitle}>Unlock to see your codes.</Text>
+            {activeSessionUser && (
+              <View
+                style={{
+                  width: "100%",
+                  borderWidth: 1,
+                  borderColor: themeColors.borderSubtle,
+                  backgroundColor: themeColors.bgElevated,
+                  borderRadius: 8,
+                  paddingVertical: 10,
+                  paddingHorizontal: 12,
+                  marginBottom: 16,
+                  alignItems: "center",
+                }}
+              >
+                <Text style={{ color: themeColors.textMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.8 }}>
+                  SIGNED IN AS
+                </Text>
+                <Text style={{ color: themeColors.textPrimary, fontSize: 14, fontWeight: "700", marginTop: 2 }} numberOfLines={1}>
+                  {activeSessionUser.fullName || activeSessionUser.email}
+                </Text>
+                {activeSessionUser.fullName ? (
+                  <Text style={{ color: themeColors.textMuted, fontSize: 12, marginTop: 1 }} numberOfLines={1}>
+                    {activeSessionUser.email}
+                  </Text>
+                ) : null}
+              </View>
+            )}
 
             {pendingChallenge && (
               <View style={styles.lockChallengeNotice}>
@@ -2065,24 +1966,6 @@ export default function AuthenticatorScreen() {
             <Text style={styles.headerTitle}>Authenticator</Text>
           </View>
 
-          <TouchableOpacity
-            style={[styles.quickLockIconBtn, { marginRight: 6 }]}
-            onPress={handleToggleTheme}
-          >
-            <Text style={styles.quickLockIconText}>
-              {themeMode === "dark" ? "LIGHT" : "DARK"}
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.quickLockIconBtn, { marginRight: 6 }]}
-            onPress={() => setShowAccountSwitcherModal(true)}
-          >
-            <Text style={styles.quickLockIconText}>
-              {activeSessionUser ? activeSessionUser.email.split("@")[0].toUpperCase().slice(0, 10) : "SIGN IN"}
-            </Text>
-          </TouchableOpacity>
-
           {((requireBiometrics && hasBiometricHardware) || Boolean(masterPin)) && (
             <TouchableOpacity style={styles.quickLockIconBtn} onPress={handleLockApp}>
               <Text style={styles.quickLockIconText}>LOCK</Text>
@@ -2091,12 +1974,12 @@ export default function AuthenticatorScreen() {
         </View>
       </View>
 
-      {/* Platform Adaptive Canvas: Direct Tab switching on Web, Swipable Pager on Native Mobile */}
+      {/* Web: direct tab switch. Native: swipeable pager */}
       {Platform.OS === "web" ? (
         <View style={styles.webTabContainer}>
-          {activeTab === "CODES" && renderPasscodesTab()}
-          {activeTab === "PAIR" && renderPairKeyTab()}
-          {activeTab === "SECURITY" && renderSystemTab()}
+          {activeTab === "DEVICES" && renderDevicesTab()}
+          {activeTab === "KEYS" && renderSecretKeyTab()}
+          {activeTab === "PROFILE" && renderProfileTab()}
         </View>
       ) : (
         <ScrollView
@@ -2105,100 +1988,54 @@ export default function AuthenticatorScreen() {
           pagingEnabled
           showsHorizontalScrollIndicator={false}
           onMomentumScrollEnd={handleScrollEnd}
+          onLayout={() =>
+            pagerRef.current?.scrollTo({ x: TAB_ORDER.indexOf(activeTab) * pageWidth, animated: false })
+          }
           style={styles.pagerContainer}
         >
           <View style={[styles.pageItem, { width: pageWidth }]}>
-            {renderPasscodesTab()}
+            {renderDevicesTab()}
           </View>
           <View style={[styles.pageItem, { width: pageWidth }]}>
-            {renderPairKeyTab()}
+            {renderSecretKeyTab()}
           </View>
           <View style={[styles.pageItem, { width: pageWidth }]}>
-            {renderSystemTab()}
+            {renderProfileTab()}
           </View>
         </ScrollView>
       )}
 
-      {/* Industry Standard Bottom Floating Dock */}
+      {/* Bottom nav */}
       <View style={styles.bottomDockContainer}>
         <View style={styles.bottomDock}>
           <TouchableOpacity
-            style={[styles.dockTab, activeTab === "CODES" && styles.dockTabActive]}
-            onPress={() => handleSelectTab("CODES")}
+            style={[styles.dockTab, activeTab === "DEVICES" && styles.dockTabActive]}
+            onPress={() => handleSelectTab("DEVICES")}
           >
-            <Text style={[styles.dockTabText, activeTab === "CODES" && styles.dockTabTextActive]}>
-              PASSCODES
+            <Text style={[styles.dockTabText, activeTab === "DEVICES" && styles.dockTabTextActive]}>
+              DEVICES
             </Text>
           </TouchableOpacity>
 
           <TouchableOpacity
-            style={[styles.dockTab, activeTab === "PAIR" && styles.dockTabActive]}
-            onPress={() => handleSelectTab("PAIR")}
+            style={[styles.dockTab, activeTab === "KEYS" && styles.dockTabActive]}
+            onPress={() => handleSelectTab("KEYS")}
           >
-            <Text style={[styles.dockTabText, activeTab === "PAIR" && styles.dockTabTextActive]}>
-              + PAIR KEY
+            <Text style={[styles.dockTabText, activeTab === "KEYS" && styles.dockTabTextActive]}>
+              SECRET KEY
             </Text>
           </TouchableOpacity>
 
           <TouchableOpacity
-            style={[styles.dockTab, activeTab === "SECURITY" && styles.dockTabActive]}
-            onPress={() => handleSelectTab("SECURITY")}
+            style={[styles.dockTab, activeTab === "PROFILE" && styles.dockTabActive]}
+            onPress={() => handleSelectTab("PROFILE")}
           >
-            <Text style={[styles.dockTabText, activeTab === "SECURITY" && styles.dockTabTextActive]}>
-              SYSTEM
+            <Text style={[styles.dockTabText, activeTab === "PROFILE" && styles.dockTabTextActive]}>
+              PROFILE
             </Text>
           </TouchableOpacity>
         </View>
       </View>
-
-      {/* Full-Screen QR Code Scanner Modal (Mounted only when active) */}
-      {showScanner && (
-        <Modal
-          visible={true}
-          animationType="slide"
-          onRequestClose={() => setShowScanner(false)}
-        >
-          <SafeAreaView style={styles.scannerContainer}>
-            <View style={styles.scannerNavbar}>
-              <View>
-                <Text style={styles.scannerNavTitle}>Scan Enrollment QR Code</Text>
-                <Text style={styles.scannerNavSubtitle}>Point camera at the Sentinel QR code</Text>
-              </View>
-              <TouchableOpacity
-                onPress={() => setShowScanner(false)}
-                style={styles.scannerCloseButton}
-              >
-                <Text style={styles.scannerCloseButtonText}>CLOSE</Text>
-              </TouchableOpacity>
-            </View>
-
-            {permission?.granted ? (
-              <View style={styles.cameraWrapper}>
-                <CameraView
-                  style={styles.cameraView}
-                  barcodeScannerSettings={{
-                    barcodeTypes: ["qr"],
-                  }}
-                  onBarcodeScanned={handleBarcodeScanned}
-                />
-                <View style={styles.viewfinderOverlay}>
-                  <View style={styles.viewfinderBox}>
-                    <View style={[styles.cornerBracket, styles.topLeftBracket]} />
-                    <View style={[styles.cornerBracket, styles.topRightBracket]} />
-                    <View style={[styles.cornerBracket, styles.bottomLeftBracket]} />
-                    <View style={[styles.cornerBracket, styles.bottomRightBracket]} />
-                  </View>
-                  <Text style={styles.viewfinderHint}>Align QR code within the frame</Text>
-                </View>
-              </View>
-            ) : (
-              <View style={styles.cameraFallback}>
-                <Text style={styles.cameraFallbackText}>Initializing camera...</Text>
-              </View>
-            )}
-          </SafeAreaView>
-        </Modal>
-      )}
 
       {/* In-App Push Authorization Modal (Gate-aware: waits for vault unlock; Back minimizes instead of denying) */}
       {isVaultUnlocked && pendingChallenge !== null && !isChallengeMinimized && (
