@@ -209,18 +209,11 @@ export default function AuthenticatorScreen() {
   const visibleAccounts = useMemo(() => {
     if (!activeSessionUser || typeof activeSessionUser.email !== "string") return [];
     const activeEmail = activeSessionUser.email.trim().toLowerCase();
-    const otherSessionEmails = new Set(
-      signedInAccounts
-        .filter((s) => s && typeof s.email === "string")
-        .map((s) => s.email.trim().toLowerCase())
-        .filter((e) => e !== activeEmail)
-    );
     return accounts.filter((a) => {
       const accName = (typeof a?.name === "string" ? a.name : "").trim().toLowerCase();
-      if (accName === activeEmail) return true;
-      return !otherSessionEmails.has(accName);
+      return accName === activeEmail;
     });
-  }, [accounts, activeSessionUser, signedInAccounts]);
+  }, [accounts, activeSessionUser]);
 
   // Audit Logs & Master PIN State
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
@@ -638,12 +631,18 @@ export default function AuthenticatorScreen() {
 
   const handleSignOutActive = async () => {
     if (!activeSessionUser) return;
+    const signedOutEmail = activeSessionUser.email.trim().toLowerCase();
     if (activeSessionUser.ssoToken) {
       logoutMobileSession(activeSessionUser.ssoToken).catch(() => {});
     }
-    lastBoundSignaturesRef.current.delete(activeSessionUser.email.trim().toLowerCase());
+    lastBoundSignaturesRef.current.delete(signedOutEmail);
+    const remainingTotp = accounts.filter(
+      (a) => (typeof a?.name === "string" ? a.name : "").trim().toLowerCase() !== signedOutEmail
+    );
+    setAccounts(remainingTotp);
+    await saveAccountsToVault(remainingTotp).catch(() => {});
     const remaining = signedInAccounts.filter(
-      (a) => a.email.toLowerCase() !== activeSessionUser.email.toLowerCase()
+      (a) => a.email.toLowerCase() !== signedOutEmail
     );
     const nextEmail = remaining[0]?.email || null;
     setSignedInAccounts(remaining);
