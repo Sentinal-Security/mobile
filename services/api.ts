@@ -184,7 +184,7 @@ export async function fetchAccountActivity(params: {
       email: params.email,
       totpCode: params.totpCode,
       deviceUuid: params.deviceUuid,
-      limit: String(params.limit ?? 25),
+      limit: String(params.limit ?? 100),
     });
     const res = await fetch(`${API_BASE_URL}/api/mfa/account-activity?${query.toString()}`, {
       signal: controller.signal,
@@ -265,7 +265,7 @@ export async function loginMobileAccount(
 
 export async function fetchPersonalAuditLogs(
   userId: number,
-  limit = 30
+  limit = 100
 ): Promise<{ success: boolean; message?: string; data?: ServerAuditLogEntry[] }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);

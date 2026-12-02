@@ -78,6 +78,14 @@ import {
   type MobileRemoteConfig,
   type PushApprovalMode,
 } from "@/utils/remoteConfig";
+import {
+  filterLocalAuditLogs,
+  filterServerLogs,
+  paginateItems,
+  type LocalEventGroupFilter,
+  type ServerCategoryFilter,
+  type ServerSeverityFilter,
+} from "@/utils/activityFilter";
 
 async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -180,6 +188,14 @@ export default function AuthenticatorScreen() {
   const [personalLogs, setPersonalLogs] = useState<ServerAuditLogEntry[]>([]);
   const [personalLogsLoading, setPersonalLogsLoading] = useState(false);
   const [personalLogsError, setPersonalLogsError] = useState<string | null>(null);
+  const [personalLogsQuery, setPersonalLogsQuery] = useState("");
+  const [personalLogsCategory, setPersonalLogsCategory] = useState<ServerCategoryFilter>("ALL");
+  const [personalLogsSeverity, setPersonalLogsSeverity] = useState<ServerSeverityFilter>("ALL");
+  const [personalLogsPage, setPersonalLogsPage] = useState(1);
+  const [localLogsGroup, setLocalLogsGroup] = useState<LocalEventGroupFilter>("ALL");
+  const [localLogsPage, setLocalLogsPage] = useState(1);
+  const [modalActivityQuery, setModalActivityQuery] = useState("");
+  const [modalActivityPage, setModalActivityPage] = useState(1);
 
   const activeSessionUser =
     signedInAccounts.find((a) => a && typeof a.email === "string" && a.email === activeAccountEmail) ||
@@ -460,10 +476,11 @@ export default function AuthenticatorScreen() {
     }
     setPersonalLogsLoading(true);
     setPersonalLogsError(null);
-    const res = await fetchPersonalAuditLogs(account.userId, 30);
+    const res = await fetchPersonalAuditLogs(account.userId, 100);
     setPersonalLogsLoading(false);
     if (res.success && Array.isArray(res.data)) {
       setPersonalLogs(res.data);
+      setPersonalLogsPage(1);
     } else {
       setPersonalLogsError(res.message || "Could not load account activity logs.");
     }
@@ -1149,6 +1166,8 @@ export default function AuthenticatorScreen() {
     setActivityAccount(account);
     setServerActivityLogs([]);
     setActivityError(null);
+    setModalActivityQuery("");
+    setModalActivityPage(1);
 
     if (!account.name || !account.name.includes("@") || !deviceUuid) {
       setActivityError("Server activity is available for Sentinel email-bound accounts.");
@@ -1162,7 +1181,7 @@ export default function AuthenticatorScreen() {
         email: account.name.trim().toLowerCase(),
         totpCode,
         deviceUuid,
-        limit: 25,
+        limit: 100,
       });
       if (res.success && Array.isArray(res.data)) {
         setServerActivityLogs(res.data);
@@ -1318,6 +1337,73 @@ export default function AuthenticatorScreen() {
     </ScrollView>
   );
 
+  const ACTIVITY_PAGE_SIZE = 5;
+
+  const filteredPersonalLogs = useMemo(
+    () =>
+      filterServerLogs(personalLogs, {
+        query: personalLogsQuery,
+        category: personalLogsCategory,
+        severity: personalLogsSeverity,
+      }),
+    [personalLogs, personalLogsQuery, personalLogsCategory, personalLogsSeverity]
+  );
+
+  const personalPagination = useMemo(
+    () => paginateItems(filteredPersonalLogs, personalLogsPage, ACTIVITY_PAGE_SIZE),
+    [filteredPersonalLogs, personalLogsPage]
+  );
+
+  const filteredLocalLogs = useMemo(
+    () =>
+      filterLocalAuditLogs(auditLogs, {
+        group: localLogsGroup,
+      }),
+    [auditLogs, localLogsGroup]
+  );
+
+  const localPagination = useMemo(
+    () => paginateItems(filteredLocalLogs, localLogsPage, ACTIVITY_PAGE_SIZE),
+    [filteredLocalLogs, localLogsPage]
+  );
+
+  const filteredModalLogs = useMemo(
+    () =>
+      filterServerLogs(serverActivityLogs, {
+        query: modalActivityQuery,
+      }),
+    [serverActivityLogs, modalActivityQuery]
+  );
+
+  const modalPagination = useMemo(
+    () => paginateItems(filteredModalLogs, modalActivityPage, ACTIVITY_PAGE_SIZE),
+    [filteredModalLogs, modalActivityPage]
+  );
+
+  const serverCategoryChips: { value: ServerCategoryFilter; label: string }[] = [
+    { value: "ALL", label: "All" },
+    { value: "AUTH", label: "Auth" },
+    { value: "MFA", label: "MFA" },
+    { value: "SSO", label: "SSO" },
+    { value: "ADMIN", label: "Admin" },
+    { value: "TELEMETRY", label: "Telemetry" },
+  ];
+
+  const serverSeverityChips: { value: ServerSeverityFilter; label: string }[] = [
+    { value: "ALL", label: "All Levels" },
+    { value: "INFO", label: "Info" },
+    { value: "WARN", label: "Warnings" },
+    { value: "ALERT", label: "Alerts" },
+  ];
+
+  const localGroupChips: { value: LocalEventGroupFilter; label: string }[] = [
+    { value: "ALL", label: "All" },
+    { value: "APPROVED", label: "Approved" },
+    { value: "DENIED", label: "Denied" },
+    { value: "PAIRING", label: "Pairing" },
+    { value: "VAULT", label: "Vault & PIN" },
+  ];
+
   const renderLogsFooter = () => (
     <View style={{ marginTop: 6 }}>
       <View style={styles.securitySectionCard}>
@@ -1342,29 +1428,144 @@ export default function AuthenticatorScreen() {
           <Text style={{ color: "#fb7185", fontSize: 11, marginBottom: 8 }}>{personalLogsError}</Text>
         )}
 
-        {personalLogs.length > 0 ? (
-          <View style={styles.auditList}>
-            {personalLogs.slice(0, 20).map((log) => (
-              <View key={log.id} style={styles.auditItem}>
-                <View style={styles.auditTopRow}>
-                  <View style={styles.auditTypeBadge}>
-                    <Text style={styles.auditTypeBadgeText}>{log.actionType}</Text>
+        {personalLogs.length > 0 && (
+          <>
+            <View style={styles.activitySearchRow}>
+              <TextInput
+                style={styles.activitySearchInput}
+                placeholder="Search action, IP, target, device..."
+                placeholderTextColor={themeColors.textMuted}
+                value={personalLogsQuery}
+                onChangeText={(text) => {
+                  setPersonalLogsQuery(text);
+                  setPersonalLogsPage(1);
+                }}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+              {personalLogsQuery.length > 0 && (
+                <TouchableOpacity
+                  style={styles.activityClearBtn}
+                  onPress={() => {
+                    setPersonalLogsQuery("");
+                    setPersonalLogsPage(1);
+                  }}
+                >
+                  <Text style={styles.activityClearBtnText}>CLEAR</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.activityChipRow}
+            >
+              {serverCategoryChips.map((chip) => {
+                const active = personalLogsCategory === chip.value;
+                return (
+                  <TouchableOpacity
+                    key={chip.value}
+                    style={[styles.activityChip, active && styles.activityChipActive]}
+                    onPress={() => {
+                      setPersonalLogsCategory(chip.value);
+                      setPersonalLogsPage(1);
+                    }}
+                  >
+                    <Text style={[styles.activityChipText, active && styles.activityChipTextActive]}>
+                      {chip.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.activityChipRow}
+            >
+              {serverSeverityChips.map((chip) => {
+                const active = personalLogsSeverity === chip.value;
+                return (
+                  <TouchableOpacity
+                    key={chip.value}
+                    style={[styles.activityChip, active && styles.activityChipActive]}
+                    onPress={() => {
+                      setPersonalLogsSeverity(chip.value);
+                      setPersonalLogsPage(1);
+                    }}
+                  >
+                    <Text style={[styles.activityChipText, active && styles.activityChipTextActive]}>
+                      {chip.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          </>
+        )}
+
+        {personalPagination.pageItems.length > 0 ? (
+          <>
+            <View style={styles.auditList}>
+              {personalPagination.pageItems.map((log) => (
+                <View key={log.id} style={styles.auditItem}>
+                  <View style={styles.auditTopRow}>
+                    <View style={styles.auditTypeBadge}>
+                      <Text style={styles.auditTypeBadgeText}>{log.actionType}</Text>
+                    </View>
+                    <Text style={styles.auditTimeText}>{log.createdAt}</Text>
                   </View>
-                  <Text style={styles.auditTimeText}>{log.createdAt}</Text>
+                  <Text style={styles.auditItemDetails}>{log.details || log.actionType}</Text>
+                  <Text style={styles.auditItemOrigin}>
+                    IP: {log.ipAddress || "N/A"} | Target: {log.targetResource || "N/A"}
+                  </Text>
+                  <Text style={styles.auditItemAccount}>
+                    Device: {log.userAgent || "Unknown device"}
+                  </Text>
                 </View>
-                <Text style={styles.auditItemDetails}>{log.details || log.actionType}</Text>
-                <Text style={styles.auditItemOrigin}>
-                  IP: {log.ipAddress || "N/A"} | Target: {log.targetResource || "N/A"}
+              ))}
+            </View>
+
+            {personalPagination.totalItems > ACTIVITY_PAGE_SIZE && (
+              <View style={styles.paginationRow}>
+                <TouchableOpacity
+                  style={[
+                    styles.paginationBtn,
+                    personalPagination.safePage <= 1 && styles.paginationBtnDisabled,
+                  ]}
+                  disabled={personalPagination.safePage <= 1}
+                  onPress={() => setPersonalLogsPage((p) => Math.max(1, p - 1))}
+                >
+                  <Text style={styles.paginationBtnText}>PREV</Text>
+                </TouchableOpacity>
+                <Text style={styles.paginationInfoText}>
+                  Page {personalPagination.safePage} of {personalPagination.totalPages} ({personalPagination.totalItems})
                 </Text>
-                <Text style={styles.auditItemAccount}>
-                  Device: {log.userAgent || "Unknown device"}
-                </Text>
+                <TouchableOpacity
+                  style={[
+                    styles.paginationBtn,
+                    personalPagination.safePage >= personalPagination.totalPages &&
+                      styles.paginationBtnDisabled,
+                  ]}
+                  disabled={personalPagination.safePage >= personalPagination.totalPages}
+                  onPress={() =>
+                    setPersonalLogsPage((p) => Math.min(personalPagination.totalPages, p + 1))
+                  }
+                >
+                  <Text style={styles.paginationBtnText}>NEXT</Text>
+                </TouchableOpacity>
               </View>
-            ))}
-          </View>
+            )}
+          </>
         ) : (
           <Text style={styles.emptyAuditText}>
-            {personalLogsLoading ? "Loading account activity..." : "No activity yet."}
+            {personalLogsLoading
+              ? "Loading account activity..."
+              : personalLogs.length > 0
+              ? "No activity matches the selected filters."
+              : "No activity yet."}
           </Text>
         )}
       </View>
@@ -1378,58 +1579,119 @@ export default function AuthenticatorScreen() {
           Sign-in approvals, denials and lock events on this phone.
         </Text>
 
-        {auditLogs.length > 0 ? (
-          <View style={styles.auditList}>
-            {auditLogs.slice(0, 20).map((log) => {
-              const dateStr = new Date(log.timestamp).toLocaleTimeString("en-US", {
-                hour: "2-digit",
-                minute: "2-digit",
-                second: "2-digit",
-                hour12: true,
-              });
-              const isApproval = log.eventType === "LOGIN_APPROVED";
-              const isDenial = log.eventType === "LOGIN_DENIED";
-              const isPair = log.eventType === "ACCOUNT_PAIRED";
-
+        {auditLogs.length > 0 && (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.activityChipRow}
+          >
+            {localGroupChips.map((chip) => {
+              const active = localLogsGroup === chip.value;
               return (
-                <View key={log.id} style={styles.auditItem}>
-                  <View style={styles.auditTopRow}>
-                    <View
-                      style={[
-                        styles.auditTypeBadge,
-                        isApproval && styles.auditTypeBadgeSuccess,
-                        isDenial && styles.auditTypeBadgeDanger,
-                        isPair && styles.auditTypeBadgeInfo,
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.auditTypeBadgeText,
-                          isApproval && styles.auditTypeBadgeTextSuccess,
-                          isDenial && styles.auditTypeBadgeTextDanger,
-                          isPair && styles.auditTypeBadgeTextInfo,
-                        ]}
-                      >
-                        {log.eventType.replace(/_/g, " ")}
-                      </Text>
-                    </View>
-                    <Text style={styles.auditTimeText}>{dateStr}</Text>
-                  </View>
-                  <Text style={styles.auditItemTitle}>{log.title}</Text>
-                  <Text style={styles.auditItemDetails}>{log.details}</Text>
-                  {log.origin ? (
-                    <Text style={styles.auditItemOrigin}>ORIGIN: {log.origin}</Text>
-                  ) : null}
-                  {log.account ? (
-                    <Text style={styles.auditItemAccount}>IDENTITY: {log.account}</Text>
-                  ) : null}
-                </View>
+                <TouchableOpacity
+                  key={chip.value}
+                  style={[styles.activityChip, active && styles.activityChipActive]}
+                  onPress={() => {
+                    setLocalLogsGroup(chip.value);
+                    setLocalLogsPage(1);
+                  }}
+                >
+                  <Text style={[styles.activityChipText, active && styles.activityChipTextActive]}>
+                    {chip.label}
+                  </Text>
+                </TouchableOpacity>
               );
             })}
-          </View>
+          </ScrollView>
+        )}
+
+        {localPagination.pageItems.length > 0 ? (
+          <>
+            <View style={styles.auditList}>
+              {localPagination.pageItems.map((log) => {
+                const dateStr = new Date(log.timestamp).toLocaleTimeString("en-US", {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                  second: "2-digit",
+                  hour12: true,
+                });
+                const isApproval = log.eventType === "LOGIN_APPROVED";
+                const isDenial = log.eventType === "LOGIN_DENIED";
+                const isPair = log.eventType === "ACCOUNT_PAIRED";
+
+                return (
+                  <View key={log.id} style={styles.auditItem}>
+                    <View style={styles.auditTopRow}>
+                      <View
+                        style={[
+                          styles.auditTypeBadge,
+                          isApproval && styles.auditTypeBadgeSuccess,
+                          isDenial && styles.auditTypeBadgeDanger,
+                          isPair && styles.auditTypeBadgeInfo,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.auditTypeBadgeText,
+                            isApproval && styles.auditTypeBadgeTextSuccess,
+                            isDenial && styles.auditTypeBadgeTextDanger,
+                            isPair && styles.auditTypeBadgeTextInfo,
+                          ]}
+                        >
+                          {log.eventType.replace(/_/g, " ")}
+                        </Text>
+                      </View>
+                      <Text style={styles.auditTimeText}>{dateStr}</Text>
+                    </View>
+                    <Text style={styles.auditItemTitle}>{log.title}</Text>
+                    <Text style={styles.auditItemDetails}>{log.details}</Text>
+                    {log.origin ? (
+                      <Text style={styles.auditItemOrigin}>ORIGIN: {log.origin}</Text>
+                    ) : null}
+                    {log.account ? (
+                      <Text style={styles.auditItemAccount}>IDENTITY: {log.account}</Text>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+
+            {localPagination.totalItems > ACTIVITY_PAGE_SIZE && (
+              <View style={styles.paginationRow}>
+                <TouchableOpacity
+                  style={[
+                    styles.paginationBtn,
+                    localPagination.safePage <= 1 && styles.paginationBtnDisabled,
+                  ]}
+                  disabled={localPagination.safePage <= 1}
+                  onPress={() => setLocalLogsPage((p) => Math.max(1, p - 1))}
+                >
+                  <Text style={styles.paginationBtnText}>PREV</Text>
+                </TouchableOpacity>
+                <Text style={styles.paginationInfoText}>
+                  Page {localPagination.safePage} of {localPagination.totalPages} ({localPagination.totalItems})
+                </Text>
+                <TouchableOpacity
+                  style={[
+                    styles.paginationBtn,
+                    localPagination.safePage >= localPagination.totalPages &&
+                      styles.paginationBtnDisabled,
+                  ]}
+                  disabled={localPagination.safePage >= localPagination.totalPages}
+                  onPress={() =>
+                    setLocalLogsPage((p) => Math.min(localPagination.totalPages, p + 1))
+                  }
+                >
+                  <Text style={styles.paginationBtnText}>NEXT</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+          </>
         ) : (
           <View style={styles.emptyAuditBox}>
-            <Text style={styles.emptyAuditText}>Nothing yet.</Text>
+            <Text style={styles.emptyAuditText}>
+              {auditLogs.length > 0 ? "No phone events match the selected filter." : "Nothing yet."}
+            </Text>
           </View>
         )}
       </View>
@@ -2327,27 +2589,90 @@ export default function AuthenticatorScreen() {
               ) : serverActivityLogs.length === 0 ? (
                 <Text style={styles.emptyAuditText}>No server activity recorded for this account.</Text>
               ) : (
-                <ScrollView style={styles.activityScrollList} showsVerticalScrollIndicator={false}>
-                  {serverActivityLogs.map((item) => (
-                    <View key={item.id} style={styles.auditItem}>
-                      <View style={styles.auditTopRow}>
-                        <View style={styles.auditTypeBadge}>
-                          <Text style={styles.auditTypeBadgeText}>
-                            {item.actionType.replace(/_/g, " ")}
-                          </Text>
+                <>
+                  <View style={styles.activitySearchRow}>
+                    <TextInput
+                      style={styles.activitySearchInput}
+                      placeholder="Filter account activity..."
+                      placeholderTextColor={themeColors.textMuted}
+                      value={modalActivityQuery}
+                      onChangeText={(text) => {
+                        setModalActivityQuery(text);
+                        setModalActivityPage(1);
+                      }}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                    />
+                    {modalActivityQuery.length > 0 && (
+                      <TouchableOpacity
+                        style={styles.activityClearBtn}
+                        onPress={() => {
+                          setModalActivityQuery("");
+                          setModalActivityPage(1);
+                        }}
+                      >
+                        <Text style={styles.activityClearBtnText}>CLEAR</Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+
+                  {modalPagination.pageItems.length === 0 ? (
+                    <Text style={styles.emptyAuditText}>No matching activity found.</Text>
+                  ) : (
+                    <ScrollView style={styles.activityScrollList} showsVerticalScrollIndicator={false}>
+                      {modalPagination.pageItems.map((item) => (
+                        <View key={item.id} style={styles.auditItem}>
+                          <View style={styles.auditTopRow}>
+                            <View style={styles.auditTypeBadge}>
+                              <Text style={styles.auditTypeBadgeText}>
+                                {item.actionType.replace(/_/g, " ")}
+                              </Text>
+                            </View>
+                            <Text style={styles.auditTimeText}>{item.createdAt}</Text>
+                          </View>
+                          <Text style={styles.auditItemDetails}>{item.details}</Text>
+                          {item.targetResource ? (
+                            <Text style={styles.auditItemOrigin}>TARGET: {item.targetResource}</Text>
+                          ) : null}
+                          {item.ipAddress ? (
+                            <Text style={styles.auditItemAccount}>IP: {item.ipAddress}</Text>
+                          ) : null}
                         </View>
-                        <Text style={styles.auditTimeText}>{item.createdAt}</Text>
-                      </View>
-                      <Text style={styles.auditItemDetails}>{item.details}</Text>
-                      {item.targetResource ? (
-                        <Text style={styles.auditItemOrigin}>TARGET: {item.targetResource}</Text>
-                      ) : null}
-                      {item.ipAddress ? (
-                        <Text style={styles.auditItemAccount}>IP: {item.ipAddress}</Text>
-                      ) : null}
+                      ))}
+                    </ScrollView>
+                  )}
+
+                  {modalPagination.totalItems > ACTIVITY_PAGE_SIZE && (
+                    <View style={styles.paginationRow}>
+                      <TouchableOpacity
+                        style={[
+                          styles.paginationBtn,
+                          modalPagination.safePage <= 1 && styles.paginationBtnDisabled,
+                        ]}
+                        disabled={modalPagination.safePage <= 1}
+                        onPress={() => setModalActivityPage((p) => Math.max(1, p - 1))}
+                      >
+                        <Text style={styles.paginationBtnText}>PREV</Text>
+                      </TouchableOpacity>
+                      <Text style={styles.paginationInfoText}>
+                        Page {modalPagination.safePage} of {modalPagination.totalPages} ({modalPagination.totalItems})
+                      </Text>
+                      <TouchableOpacity
+                        style={[
+                          styles.paginationBtn,
+                          modalPagination.safePage >= modalPagination.totalPages &&
+                            styles.paginationBtnDisabled,
+                        ]}
+                        disabled={modalPagination.safePage >= modalPagination.totalPages}
+                        onPress={() =>
+                          setModalActivityPage((p) => Math.min(modalPagination.totalPages, p + 1))
+                        }
+                      >
+                        <Text style={styles.paginationBtnText}>NEXT</Text>
+                      </TouchableOpacity>
                     </View>
-                  ))}
-                </ScrollView>
+                  )}
+                </>
               )}
             </View>
           </View>
@@ -4306,6 +4631,95 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     marginBottom: 12,
   },
   activityScrollList: {
-    maxHeight: 380,
+    maxHeight: 340,
+  },
+  activitySearchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginBottom: 8,
+  },
+  activitySearchInput: {
+    flex: 1,
+    backgroundColor: colors.bgInput,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    fontSize: 12,
+    color: colors.textPrimary,
+  },
+  activityClearBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 6,
+    backgroundColor: colors.bgElevated,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  activityClearBtnText: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: colors.textSecondary,
+    letterSpacing: 0.4,
+  },
+  activityChipRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingBottom: 8,
+  },
+  activityChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+    backgroundColor: colors.bgElevated,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  activityChipActive: {
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
+  },
+  activityChipText: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: colors.textMuted,
+  },
+  activityChipTextActive: {
+    color: colors.accent,
+    fontWeight: "800",
+  },
+  paginationRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: 12,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: colors.borderSubtle,
+  },
+  paginationBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 6,
+    backgroundColor: colors.bgElevated,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  paginationBtnDisabled: {
+    opacity: 0.4,
+  },
+  paginationBtnText: {
+    fontSize: 10,
+    fontWeight: "800",
+    color: colors.textPrimary,
+    letterSpacing: 0.6,
+  },
+  paginationInfoText: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: colors.textMuted,
   },
 });
