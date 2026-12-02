@@ -299,7 +299,9 @@ export function hashPinWithSalt(pin: string, salt: string): string {
       h2 = Math.imul(h2, 0x85ebca6b);
     }
   }
-  return `v1$${salt}$${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+  const h1Hex = (h1 >>> 0).toString(16).padStart(8, "0");
+  const h2Hex = (h2 >>> 0).toString(16).padStart(8, "0");
+  return ["v1", salt, h1Hex, h2Hex].join("$");
 }
 
 export function verifyHashedPin(enteredPin: string, storedValue: string): boolean {
@@ -314,7 +316,7 @@ export function verifyHashedPin(enteredPin: string, storedValue: string): boolea
   if (parts.length === 3) {
     const salt = parts[1];
     const expectedParts = hashPinWithSalt(enteredPin, salt).split("$");
-    return expectedParts.length === 4 && `${expectedParts[2]}${expectedParts[3]}` === parts[2];
+    return expectedParts.slice(2).join("") === parts[2];
   }
   return false;
 }
