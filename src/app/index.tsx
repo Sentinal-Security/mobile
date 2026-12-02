@@ -303,6 +303,7 @@ export default function AuthenticatorScreen() {
           Platform.OS === "web"
             ? window.localStorage.getItem(MOBILE_SESSIONS_KEY)
             : await withTimeout(SecureStore.getItemAsync(MOBILE_SESSIONS_KEY), 1500);
+        let hasValidSession = false;
         if (rawSessions && isMounted) {
           try {
             const parsed = JSON.parse(rawSessions);
@@ -311,12 +312,25 @@ export default function AuthenticatorScreen() {
                 (acc: unknown): acc is MobileSessionUser =>
                   Boolean(acc && typeof acc === "object" && typeof (acc as MobileSessionUser).email === "string" && (acc as MobileSessionUser).email.trim().length > 0)
               );
+              hasValidSession = validAccounts.length > 0;
               setSignedInAccounts(validAccounts);
             }
             if (typeof parsed?.activeEmail === "string" && parsed.activeEmail.trim().length > 0) {
               setActiveAccountEmail(parsed.activeEmail);
             }
           } catch {}
+        }
+
+        // Never leave an orphaned PIN behind when no account is signed in
+        if (!hasValidSession && storedPin && isMounted) {
+          await clearMasterPin().catch(() => {});
+          await resetPinFailures().catch(() => {});
+          setMasterPin(null);
+          setPinLockoutUntil(0);
+          if (enforceBio && (!hasHw || !isEnr)) {
+            setIsPinSetupMode(true);
+            setIsVaultUnlocked(false);
+          }
         }
 
         const savedTheme =
@@ -559,6 +573,17 @@ export default function AuthenticatorScreen() {
     setActiveAccountEmail(nextEmail);
     setPendingChallenge(null);
     await persistMobileSessions(remaining, nextEmail);
+    if (remaining.length === 0) {
+      await clearMasterPin().catch(() => {});
+      await resetPinFailures().catch(() => {});
+      setMasterPin(null);
+      setPinLockoutUntil(0);
+      setEnteredPin("");
+      setSetupPin("");
+      setSetupPinConfirm("");
+      setPinErrorMessage(null);
+      setIsPinSetupMode(!hasBiometricHardware || !biometricEnrolled);
+    }
     setShowAccountSwitcherModal(false);
   };
 
