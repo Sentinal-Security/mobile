@@ -28,6 +28,9 @@ import * as SplashScreen from "expo-splash-screen";
 import * as Device from "expo-device";
 import * as SecureStore from "expo-secure-store";
 import { DARK_COLORS, LIGHT_COLORS, type ThemeColors } from "../theme/colors";
+import appConfig from "../../app.json";
+
+const APP_VERSION = appConfig?.expo?.version || "1.0.1";
 import { ImageCaptcha, IMAGE_CAPTCHA_POOL_LENGTH } from "../components/ImageCaptcha";
 import {
   generateTotp,
@@ -1887,6 +1890,10 @@ export default function AuthenticatorScreen() {
               >
                 <Text style={styles.portalHelperButtonText}>OPEN SENTINEL WEB PORTAL</Text>
               </TouchableOpacity>
+
+              <Text style={{ color: themeColors.textMuted, fontSize: 11, marginTop: 14, fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace" }}>
+                v{APP_VERSION}
+              </Text>
             </View>
           </SafeAreaView>
         </View>
@@ -2021,6 +2028,10 @@ export default function AuthenticatorScreen() {
             >
               <Text style={styles.portalHelperButtonText}>OPEN SENTINEL WEB PORTAL</Text>
             </TouchableOpacity>
+
+            <Text style={{ color: themeColors.textMuted, fontSize: 11, marginTop: 14, fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace" }}>
+              v{APP_VERSION}
+            </Text>
           </View>
         </SafeAreaView>
       </View>
@@ -2543,6 +2554,9 @@ export default function AuthenticatorScreen() {
           </View>
         </Modal>
       )}
+      <Text style={{ color: themeColors.textMuted, fontSize: 11, textAlign: "center", paddingVertical: 6, fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace" }}>
+        v{APP_VERSION}
+      </Text>
     </SafeAreaView>
   </View>
   );
