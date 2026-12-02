@@ -940,12 +940,6 @@ export default function AuthenticatorScreen() {
       setIsVaultUnlocked(true);
       return;
     }
-    const now = Date.now();
-    if (pinLockoutUntil > now) {
-      const waitSecs = Math.max(1, Math.ceil((pinLockoutUntil - now) / 1000));
-      setPinErrorMessage(`Too many failed PIN attempts. Wait ${waitSecs}s and try again.`);
-      return;
-    }
     if (verifyHashedPin(cleanPin, masterPin)) {
       await resetPinFailures();
       setPinLockoutUntil(0);
@@ -971,15 +965,8 @@ export default function AuthenticatorScreen() {
       });
       setAuditLogs((prev) => [newLog, ...prev]);
     } else {
-      const failureState = await recordPinFailure();
       setEnteredPin("");
-      if (failureState.lockoutUntil > Date.now()) {
-        setPinLockoutUntil(failureState.lockoutUntil);
-        const waitSecs = Math.max(1, Math.ceil((failureState.lockoutUntil - Date.now()) / 1000));
-        setPinErrorMessage(`Too many incorrect attempts. Locked for ${waitSecs}s.`);
-      } else {
-        setPinErrorMessage("Incorrect PIN. Please try again.");
-      }
+      setPinErrorMessage("Incorrect PIN. Please try again.");
     }
   };
 
