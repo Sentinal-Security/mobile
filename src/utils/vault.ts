@@ -156,7 +156,7 @@ export async function saveAccountsToVault(accounts: TotpAccount[]): Promise<bool
 }
 
 export async function loadVaultSettings(): Promise<VaultSettings> {
-  const defaultSettings: VaultSettings = { requireBiometrics: true };
+  const defaultSettings: VaultSettings = { requireBiometrics: false };
   try {
     const isSecureAvailable = await isHardwareVaultAvailable();
     if (isSecureAvailable) {
@@ -299,7 +299,9 @@ export function hashPinWithSalt(pin: string, salt: string): string {
       h2 = Math.imul(h2, 0x85ebca6b);
     }
   }
-  return `v1$${salt}$${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+  const h1Hex = (h1 >>> 0).toString(16).padStart(8, "0");
+  const h2Hex = (h2 >>> 0).toString(16).padStart(8, "0");
+  return ["v1", salt, h1Hex, h2Hex].join("$");
 }
 
 export function verifyHashedPin(enteredPin: string, storedValue: string): boolean {
@@ -307,9 +309,16 @@ export function verifyHashedPin(enteredPin: string, storedValue: string): boolea
     return enteredPin === storedValue;
   }
   const parts = storedValue.split("$");
-  if (parts.length !== 4) return false;
-  const salt = parts[1];
-  return hashPinWithSalt(enteredPin, salt) === storedValue;
+  if (parts.length === 4) {
+    const salt = parts[1];
+    return hashPinWithSalt(enteredPin, salt) === storedValue;
+  }
+  if (parts.length === 3) {
+    const salt = parts[1];
+    const expectedParts = hashPinWithSalt(enteredPin, salt).split("$");
+    return expectedParts.slice(2).join("") === parts[2];
+  }
+  return false;
 }
 
 export async function loadMasterPin(): Promise<string | null> {

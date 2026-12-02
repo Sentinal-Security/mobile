@@ -22,26 +22,30 @@ import {
 import * as WebBrowser from "expo-web-browser";
 import * as Clipboard from "expo-clipboard";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { CameraView, useCameraPermissions } from "expo-camera";
 import * as Notifications from "expo-notifications";
 import * as LocalAuthentication from "expo-local-authentication";
 import * as SplashScreen from "expo-splash-screen";
 import * as Device from "expo-device";
 import * as SecureStore from "expo-secure-store";
 import { DARK_COLORS, LIGHT_COLORS, type ThemeColors } from "../theme/colors";
+import appConfig from "../../app.json";
+
+const APP_VERSION = appConfig?.expo?.version || "1.0.1";
 import { ImageCaptcha, IMAGE_CAPTCHA_POOL_LENGTH } from "../components/ImageCaptcha";
 import {
   generateTotp,
   getSecondsRemaining,
-  parseOtpAuthUri,
-  normalizeBase32Secret,
 } from "@/utils/totp";
 import {
   recordMobileTelemetry,
   bindDevice,
   unbindDevice,
+  fetchBoundDevices,
+  syncMobilePin,
+  type BoundDevice,
   fetchAccountActivity,
   loginMobileAccount,
+  verifyMobileLoginOtp,
   logoutMobileSession,
   fetchPersonalAuditLogs,
   WEB_PORTAL_URL,
@@ -67,6 +71,22 @@ import {
   recordPinFailure,
   resetPinFailures,
 } from "@/utils/vault";
+import {
+  DEFAULT_MOBILE_CONFIG,
+  loadCachedMobileConfig,
+  syncMobileConfig,
+  buildNumberMatchOptions,
+  type MobileRemoteConfig,
+  type PushApprovalMode,
+} from "@/utils/remoteConfig";
+import {
+  filterLocalAuditLogs,
+  filterServerLogs,
+  paginateItems,
+  type LocalEventGroupFilter,
+  type ServerCategoryFilter,
+  type ServerSeverityFilter,
+} from "@/utils/activityFilter";
 
 async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -88,11 +108,16 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null
 const PORTAL_URL = "https://web-beta-orcin-33.vercel.app/";
 const API_BASE_URL = "https://backend-pi68.onrender.com";
 
+type AppTab = "DEVICES" | "KEYS" | "PROFILE";
+const TAB_ORDER: AppTab[] = ["DEVICES", "KEYS", "PROFILE"];
+
 interface PendingChallenge {
   id: number;
   userId: number;
   email: string;
   clientOrigin: string;
+  matchCode?: string;
+  approvalMode?: PushApprovalMode;
 }
 
 export default function AuthenticatorScreen() {
@@ -104,7 +129,7 @@ export default function AuthenticatorScreen() {
   const [isLoaded, setIsLoaded] = useState(false);
   const [isStartupComplete, setIsStartupComplete] = useState(false);
   const [isHardwareVault, setIsHardwareVault] = useState<boolean | null>(null);
-  const [activeTab, setActiveTab] = useState<"CODES" | "PAIR" | "SECURITY">("CODES");
+  const [activeTab, setActiveTab] = useState<AppTab>("KEYS");
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
   const [accountToDelete, setAccountToDelete] = useState<TotpAccount | null>(null);
   const pagerRef = useRef<ScrollView>(null);
@@ -116,19 +141,16 @@ export default function AuthenticatorScreen() {
   const [requireBiometrics, setRequireBiometrics] = useState(true);
   const [isVaultUnlocked, setIsVaultUnlocked] = useState(false);
 
-  // Enrollment State (Camera vs Manual Segmented Mode)
-  const [enrollmentTab, setEnrollmentTab] = useState<"SCAN" | "MANUAL">("SCAN");
-  const [accountName, setAccountName] = useState("");
-  const [accountIssuer, setAccountIssuer] = useState("");
-  const [secretKey, setSecretKey] = useState("");
-  const [manualValidationError, setManualValidationError] = useState<string | null>(null);
-  const [isResolvingSecret, setIsResolvingSecret] = useState(false);
-  const [resolvedIdentity, setResolvedIdentity] = useState<string | null>(null);
+  // Devices tab & Profile state
+  const [boundDevices, setBoundDevices] = useState<BoundDevice[]>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+  const [confirmRemoveUuid, setConfirmRemoveUuid] = useState<string | null>(null);
+  const [removingDeviceUuid, setRemovingDeviceUuid] = useState<string | null>(null);
+  const [showDeviceDetails, setShowDeviceDetails] = useState(false);
 
-  // TOTP Clock and Scanner
+  // TOTP Clock
   const [remainingSeconds, setRemainingSeconds] = useState(getSecondsRemaining());
-  const [showScanner, setShowScanner] = useState(false);
-  const [permission, requestPermission, getCameraPermission] = useCameraPermissions();
 
   // Out-of-band Push Challenge
   const [pendingChallenge, setPendingChallenge] = useState<PendingChallenge | null>(null);
@@ -156,31 +178,42 @@ export default function AuthenticatorScreen() {
   const [loginPassword, setLoginPassword] = useState("");
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginOtpStep, setLoginOtpStep] = useState(false);
+  const [loginOtpCode, setLoginOtpCode] = useState("");
+  const [loginOtpInfo, setLoginOtpInfo] = useState<string | null>(null);
+  const [loginOtpResending, setLoginOtpResending] = useState(false);
   const [mobileCaptchaVerified, setMobileCaptchaVerified] = useState(false);
   const [captchaIndex, setCaptchaIndex] = useState(0);
   const [themeMode, setThemeMode] = useState<"dark" | "light">("dark");
+  const [mobileConfig, setMobileConfig] = useState<MobileRemoteConfig>(DEFAULT_MOBILE_CONFIG);
+  const mobileConfigRef = useRef<MobileRemoteConfig>(DEFAULT_MOBILE_CONFIG);
+  mobileConfigRef.current = mobileConfig;
   const themeColors = themeMode === "light" ? LIGHT_COLORS : DARK_COLORS;
   const styles = useMemo(() => createStyles(themeColors), [themeColors]);
   const [personalLogs, setPersonalLogs] = useState<ServerAuditLogEntry[]>([]);
   const [personalLogsLoading, setPersonalLogsLoading] = useState(false);
   const [personalLogsError, setPersonalLogsError] = useState<string | null>(null);
+  const [personalLogsQuery, setPersonalLogsQuery] = useState("");
+  const [personalLogsCategory, setPersonalLogsCategory] = useState<ServerCategoryFilter>("ALL");
+  const [personalLogsSeverity, setPersonalLogsSeverity] = useState<ServerSeverityFilter>("ALL");
+  const [personalLogsPage, setPersonalLogsPage] = useState(1);
+  const [localLogsGroup, setLocalLogsGroup] = useState<LocalEventGroupFilter>("ALL");
+  const [localLogsPage, setLocalLogsPage] = useState(1);
+  const [modalActivityQuery, setModalActivityQuery] = useState("");
+  const [modalActivityPage, setModalActivityPage] = useState(1);
 
   const activeSessionUser =
-    signedInAccounts.find((a) => a.email === activeAccountEmail) || signedInAccounts[0] || null;
+    signedInAccounts.find((a) => a && typeof a.email === "string" && a.email === activeAccountEmail) ||
+    signedInAccounts.find((a) => a && typeof a.email === "string") ||
+    null;
   const visibleAccounts = useMemo(() => {
-    if (!activeSessionUser) return [];
+    if (!activeSessionUser || typeof activeSessionUser.email !== "string") return [];
     const activeEmail = activeSessionUser.email.trim().toLowerCase();
-    const otherSessionEmails = new Set(
-      signedInAccounts
-        .map((s) => s.email.trim().toLowerCase())
-        .filter((e) => e !== activeEmail)
-    );
     return accounts.filter((a) => {
-      const accName = (a.name || "").trim().toLowerCase();
-      if (accName === activeEmail) return true;
-      return !otherSessionEmails.has(accName);
+      const accName = (typeof a?.name === "string" ? a.name : "").trim().toLowerCase();
+      return accName === activeEmail;
     });
-  }, [accounts, activeSessionUser, signedInAccounts]);
+  }, [accounts, activeSessionUser]);
 
   // Audit Logs & Master PIN State
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
@@ -191,14 +224,14 @@ export default function AuthenticatorScreen() {
   const [setupPin, setSetupPin] = useState("");
   const [setupPinConfirm, setSetupPinConfirm] = useState("");
   const [pinErrorMessage, setPinErrorMessage] = useState<string | null>(null);
+  const [showSetupPin, setShowSetupPin] = useState(false);
+  const [showSetupPinConfirm, setShowSetupPinConfirm] = useState(false);
+  const [showEnteredPin, setShowEnteredPin] = useState(false);
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
 
   // Native dialog and scanner concurrency guards
   const authInFlightRef = useRef(false);
-  const scanLockRef = useRef(false);
   const lastBoundSignaturesRef = useRef<Map<string, string>>(new Map());
-  const resolveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const getCameraPermissionRef = useRef(getCameraPermission);
-  getCameraPermissionRef.current = getCameraPermission;
 
   // Non-blocking, defensive startup initialization lifecycle
   useEffect(() => {
@@ -259,7 +292,7 @@ export default function AuthenticatorScreen() {
         }
 
         const settings = (await withTimeout(loadVaultSettings(), 2000)) ?? {
-          requireBiometrics: true,
+          requireBiometrics: false,
         };
         enforceBio = settings.requireBiometrics;
         if (isMounted) {
@@ -287,16 +320,34 @@ export default function AuthenticatorScreen() {
           Platform.OS === "web"
             ? window.localStorage.getItem(MOBILE_SESSIONS_KEY)
             : await withTimeout(SecureStore.getItemAsync(MOBILE_SESSIONS_KEY), 1500);
+        let hasValidSession = false;
         if (rawSessions && isMounted) {
           try {
             const parsed = JSON.parse(rawSessions);
             if (Array.isArray(parsed?.accounts)) {
-              setSignedInAccounts(parsed.accounts);
+              const validAccounts = parsed.accounts.filter(
+                (acc: unknown): acc is MobileSessionUser =>
+                  Boolean(acc && typeof acc === "object" && typeof (acc as MobileSessionUser).email === "string" && (acc as MobileSessionUser).email.trim().length > 0)
+              );
+              hasValidSession = validAccounts.length > 0;
+              setSignedInAccounts(validAccounts);
             }
-            if (parsed?.activeEmail) {
-              setActiveAccountEmail(String(parsed.activeEmail));
+            if (typeof parsed?.activeEmail === "string" && parsed.activeEmail.trim().length > 0) {
+              setActiveAccountEmail(parsed.activeEmail);
             }
           } catch {}
+        }
+
+        // Never leave an orphaned PIN behind when no account is signed in
+        if (!hasValidSession && storedPin && isMounted) {
+          await clearMasterPin().catch(() => {});
+          await resetPinFailures().catch(() => {});
+          setMasterPin(null);
+          setPinLockoutUntil(0);
+          if (enforceBio && (!hasHw || !isEnr)) {
+            setIsPinSetupMode(true);
+            setIsVaultUnlocked(false);
+          }
         }
 
         const savedTheme =
@@ -305,6 +356,11 @@ export default function AuthenticatorScreen() {
             : await withTimeout(SecureStore.getItemAsync("sentinel_mobile_theme_v1"), 1500);
         if ((savedTheme === "light" || savedTheme === "dark") && isMounted) {
           setThemeMode(savedTheme);
+        }
+
+        const cachedConfig = await withTimeout(loadCachedMobileConfig(), 1000);
+        if (cachedConfig && isMounted) {
+          setMobileConfig(cachedConfig);
         }
       } catch {
       } finally {
@@ -318,6 +374,13 @@ export default function AuthenticatorScreen() {
           // Ignore splash screen lifecycle notice
         }
       }
+
+      // Phase 1b: Revalidate remote mobile config in background (non-blocking)
+      syncMobileConfig(API_BASE_URL).then((fresh) => {
+        if (fresh && isMounted) {
+          setMobileConfig(fresh);
+        }
+      }).catch(() => {});
 
       // Phase 2: Setup push notification channel and acquire token quietly without blocking the UI
       try {
@@ -411,10 +474,11 @@ export default function AuthenticatorScreen() {
     }
     setPersonalLogsLoading(true);
     setPersonalLogsError(null);
-    const res = await fetchPersonalAuditLogs(account.userId, 30);
+    const res = await fetchPersonalAuditLogs(account.userId, 100);
     setPersonalLogsLoading(false);
     if (res.success && Array.isArray(res.data)) {
       setPersonalLogs(res.data);
+      setPersonalLogsPage(1);
     } else {
       setPersonalLogsError(res.message || "Could not load account activity logs.");
     }
@@ -428,26 +492,7 @@ export default function AuthenticatorScreen() {
     }
   }, [activeSessionUser?.userId]);
 
-  const handleMobileSignIn = async () => {
-    if (!loginEmail.trim() || !loginPassword) {
-      setLoginError("Please enter your email and password.");
-      return;
-    }
-    if (!mobileCaptchaVerified) {
-      setLoginError("Please complete the human verification captcha.");
-      return;
-    }
-    setLoginLoading(true);
-    setLoginError(null);
-    const res = await loginMobileAccount(loginEmail, loginPassword);
-    setLoginLoading(false);
-
-    if (!res.success || !res.user) {
-      setLoginError(res.message || "Invalid email or password.");
-      return;
-    }
-
-    const signedUser = res.user;
+  const completeMobileSignIn = async (signedUser: MobileSessionUser) => {
     const merged = [
       signedUser,
       ...signedInAccounts.filter((a) => a.email.toLowerCase() !== signedUser.email.toLowerCase()),
@@ -503,7 +548,78 @@ export default function AuthenticatorScreen() {
     setShowAccountSwitcherModal(false);
     setLoginEmail("");
     setLoginPassword("");
+    setLoginOtpStep(false);
+    setLoginOtpCode("");
+    setLoginOtpInfo(null);
     resetMobileCaptcha();
+  };
+
+  const handleMobileSignIn = async () => {
+    if (!loginEmail.trim() || !loginPassword) {
+      setLoginError("Please enter your email and password.");
+      return;
+    }
+    if (!mobileCaptchaVerified) {
+      setLoginError("Please complete the human verification captcha.");
+      return;
+    }
+    setLoginLoading(true);
+    setLoginError(null);
+    setLoginOtpInfo(null);
+    const res = await loginMobileAccount(loginEmail, loginPassword);
+    setLoginLoading(false);
+
+    if (!res.success) {
+      setLoginError(res.message || "Invalid email or password.");
+      return;
+    }
+
+    if (res.mfaRequired) {
+      setLoginOtpStep(true);
+      setLoginOtpCode("");
+      setLoginOtpInfo(
+        res.message || `We sent a 6-digit verification code to ${loginEmail.trim().toLowerCase()}.`
+      );
+      return;
+    }
+
+    if (!res.user) {
+      setLoginError(res.message || "Unable to complete sign-in.");
+      return;
+    }
+
+    await completeMobileSignIn(res.user);
+  };
+
+  const handleVerifyMobileOtp = async () => {
+    const cleanCode = loginOtpCode.trim();
+    if (!/^\d{6}$/.test(cleanCode)) {
+      setLoginError("Please enter the 6-digit verification code from your email.");
+      return;
+    }
+    setLoginLoading(true);
+    setLoginError(null);
+    const res = await verifyMobileLoginOtp(loginEmail, cleanCode);
+    setLoginLoading(false);
+
+    if (!res.success || !res.user) {
+      setLoginError(res.message || "Invalid or expired verification code.");
+      return;
+    }
+
+    await completeMobileSignIn(res.user);
+  };
+
+  const handleResendMobileOtp = async () => {
+    setLoginOtpResending(true);
+    setLoginError(null);
+    const res = await loginMobileAccount(loginEmail, loginPassword);
+    setLoginOtpResending(false);
+    if (!res.success) {
+      setLoginError(res.message || "Failed to resend verification code.");
+      return;
+    }
+    setLoginOtpInfo("A new 6-digit verification code has been sent to your email.");
   };
 
   const handleSwitchAccount = async (email: string) => {
@@ -515,18 +631,35 @@ export default function AuthenticatorScreen() {
 
   const handleSignOutActive = async () => {
     if (!activeSessionUser) return;
+    const signedOutEmail = activeSessionUser.email.trim().toLowerCase();
     if (activeSessionUser.ssoToken) {
       logoutMobileSession(activeSessionUser.ssoToken).catch(() => {});
     }
-    lastBoundSignaturesRef.current.delete(activeSessionUser.email.trim().toLowerCase());
+    lastBoundSignaturesRef.current.delete(signedOutEmail);
+    const remainingTotp = accounts.filter(
+      (a) => (typeof a?.name === "string" ? a.name : "").trim().toLowerCase() !== signedOutEmail
+    );
+    setAccounts(remainingTotp);
+    await saveAccountsToVault(remainingTotp).catch(() => {});
     const remaining = signedInAccounts.filter(
-      (a) => a.email.toLowerCase() !== activeSessionUser.email.toLowerCase()
+      (a) => a.email.toLowerCase() !== signedOutEmail
     );
     const nextEmail = remaining[0]?.email || null;
     setSignedInAccounts(remaining);
     setActiveAccountEmail(nextEmail);
     setPendingChallenge(null);
     await persistMobileSessions(remaining, nextEmail);
+    if (remaining.length === 0) {
+      await clearMasterPin().catch(() => {});
+      await resetPinFailures().catch(() => {});
+      setMasterPin(null);
+      setPinLockoutUntil(0);
+      setEnteredPin("");
+      setSetupPin("");
+      setSetupPinConfirm("");
+      setPinErrorMessage(null);
+      setIsPinSetupMode(!hasBiometricHardware || !biometricEnrolled);
+    }
     setShowAccountSwitcherModal(false);
   };
 
@@ -605,10 +738,6 @@ export default function AuthenticatorScreen() {
     const appStateSub = AppState.addEventListener("change", (nextState) => {
       if (nextState === "active") {
         setRemainingSeconds(getSecondsRemaining());
-      } else if (nextState === "background" && (requireBiometrics || masterPin)) {
-        setIsVaultUnlocked(false);
-        setEnteredPin("");
-        setPinErrorMessage(null);
       }
     });
 
@@ -629,8 +758,7 @@ export default function AuthenticatorScreen() {
       if (
         !isMounted ||
         AppState.currentState !== "active" ||
-        authInFlightRef.current ||
-        showScanner
+        authInFlightRef.current
       ) {
         return;
       }
@@ -672,6 +800,14 @@ export default function AuthenticatorScreen() {
           );
           return;
         }
+        if (
+          typeof json.data?.configVersion === "number" &&
+          json.data.configVersion > mobileConfigRef.current.configVersion
+        ) {
+          syncMobileConfig(API_BASE_URL).then((fresh) => {
+            if (fresh && isMounted) setMobileConfig(fresh);
+          }).catch(() => {});
+        }
         if (json.success && json.data?.hasPending && json.data.challenge) {
           const ch = json.data.challenge;
           if (!isMounted || authInFlightRef.current) return;
@@ -706,6 +842,8 @@ export default function AuthenticatorScreen() {
               userId: ch.userId,
               email: ch.email,
               clientOrigin: ch.clientOrigin || "Sentinel Web Portal",
+              matchCode: typeof ch.matchCode === "string" ? ch.matchCode : undefined,
+              approvalMode: ch.approvalMode === "NUMBER_MATCH" ? "NUMBER_MATCH" : "YES_NO",
             };
           });
         } else if (json.success && !json.data?.hasPending) {
@@ -731,7 +869,7 @@ export default function AuthenticatorScreen() {
         clearInterval(pollInterval);
       }
     };
-  }, [activeSessionUser?.email, deviceUuid, isLoaded, isStartupComplete, showScanner]);
+  }, [activeSessionUser?.email, deviceUuid, isLoaded, isStartupComplete]);
 
 
 
@@ -747,29 +885,77 @@ export default function AuthenticatorScreen() {
     }
   };
 
-  const handleSelectTab = (tab: "CODES" | "PAIR" | "SECURITY") => {
+  const handleSelectTab = (tab: AppTab) => {
     setActiveTab(tab);
     if (Platform.OS !== "web") {
-      const index = tab === "CODES" ? 0 : tab === "PAIR" ? 1 : 2;
-      pagerRef.current?.scrollTo({ x: index * pageWidth, animated: true });
+      pagerRef.current?.scrollTo({ x: TAB_ORDER.indexOf(tab) * pageWidth, animated: true });
     }
   };
 
   const handleScrollEnd = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const offsetX = e.nativeEvent.contentOffset.x;
-    const pageIndex = Math.round(offsetX / pageWidth);
-    if (pageIndex === 0 && activeTab !== "CODES") setActiveTab("CODES");
-    else if (pageIndex === 1 && activeTab !== "PAIR") setActiveTab("PAIR");
-    else if (pageIndex === 2 && activeTab !== "SECURITY") setActiveTab("SECURITY");
+    const pageIndex = Math.round(e.nativeEvent.contentOffset.x / pageWidth);
+    const next = TAB_ORDER[pageIndex];
+    if (next && next !== activeTab) setActiveTab(next);
   };
 
   // Re-align horizontal pager when viewport resizes dynamically (native mobile)
   useEffect(() => {
     if (Platform.OS !== "web") {
-      const index = activeTab === "CODES" ? 0 : activeTab === "PAIR" ? 1 : 2;
-      pagerRef.current?.scrollTo({ x: index * pageWidth, animated: false });
+      pagerRef.current?.scrollTo({ x: TAB_ORDER.indexOf(activeTab) * pageWidth, animated: false });
     }
   }, [pageWidth]);
+
+  // Devices tab: phones bound to the active account
+  const loadBoundDevices = async () => {
+    const email = activeSessionUser?.email;
+    if (!email) {
+      setBoundDevices([]);
+      return;
+    }
+    setDevicesLoading(true);
+    setDevicesError(null);
+    const res = await fetchBoundDevices(email);
+    setDevicesLoading(false);
+    if (res.success && Array.isArray(res.data)) {
+      setBoundDevices(res.data);
+    } else {
+      setDevicesError(res.message || "Could not load devices.");
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === "DEVICES" && isVaultUnlocked && activeSessionUser?.email) {
+      loadBoundDevices();
+    }
+    setConfirmRemoveUuid(null);
+  }, [activeTab, activeSessionUser?.email, isVaultUnlocked]);
+
+  const handleRemoveBoundDevice = async (target: BoundDevice) => {
+    const email = activeSessionUser?.email?.trim().toLowerCase();
+    if (!email) return;
+    setRemovingDeviceUuid(target.deviceUuid);
+    try {
+      const res = await unbindDevice({ email, deviceUuid: target.deviceUuid });
+      if (!res?.success) {
+        setDevicesError(res?.message || "Could not remove device.");
+      } else {
+        recordAuditLog({
+          eventType: "DEVICE_UNBOUND",
+          title: "Device Removed",
+          details: `Removed ${target.deviceName || "device"} from ${email}`,
+          account: email,
+        })
+          .then((log) => setAuditLogs((prev) => [log, ...prev]))
+          .catch(() => {});
+      }
+    } catch {
+      setDevicesError("Could not reach the server.");
+    } finally {
+      setRemovingDeviceUuid(null);
+      setConfirmRemoveUuid(null);
+      loadBoundDevices();
+    }
+  };
 
   const openPortalUrl = async (url: string = PORTAL_URL) => {
     try {
@@ -802,6 +988,15 @@ export default function AuthenticatorScreen() {
     setSetupPin("");
     setSetupPinConfirm("");
 
+    if (activeSessionUser?.email) {
+      syncMobilePin({
+        email: activeSessionUser.email,
+        ssoToken: activeSessionUser.ssoToken,
+        deviceUuid,
+        pin: cleanPin,
+      }).catch(() => {});
+    }
+
     const newLog = await recordAuditLog({
       eventType: "PIN_CONFIGURED",
       title: "Master Security PIN Configured",
@@ -817,22 +1012,28 @@ export default function AuthenticatorScreen() {
       setIsVaultUnlocked(true);
       return;
     }
-    const now = Date.now();
-    if (pinLockoutUntil > now) {
-      const waitSecs = Math.max(1, Math.ceil((pinLockoutUntil - now) / 1000));
-      setPinErrorMessage(`Too many failed PIN attempts. Wait ${waitSecs}s and try again.`);
+    if (!cleanPin) {
+      setPinErrorMessage("Please enter your PIN.");
       return;
     }
     if (verifyHashedPin(cleanPin, masterPin)) {
       await resetPinFailures();
       setPinLockoutUntil(0);
-      if (!masterPin.startsWith("v1$")) {
+      if (!masterPin.startsWith("v1$") || masterPin.split("$").length !== 4) {
         const migrated = await saveMasterPin(cleanPin);
         if (migrated) setMasterPin(migrated);
       }
       setIsVaultUnlocked(true);
       setEnteredPin("");
       setPinErrorMessage(null);
+      if (activeSessionUser?.email) {
+        syncMobilePin({
+          email: activeSessionUser.email,
+          ssoToken: activeSessionUser.ssoToken,
+          deviceUuid,
+          pin: cleanPin,
+        }).catch(() => {});
+      }
       const newLog = await recordAuditLog({
         eventType: "VAULT_UNLOCKED",
         title: "Vault Unlocked",
@@ -840,15 +1041,8 @@ export default function AuthenticatorScreen() {
       });
       setAuditLogs((prev) => [newLog, ...prev]);
     } else {
-      const failureState = await recordPinFailure();
       setEnteredPin("");
-      if (failureState.lockoutUntil > Date.now()) {
-        setPinLockoutUntil(failureState.lockoutUntil);
-        const waitSecs = Math.max(1, Math.ceil((failureState.lockoutUntil - Date.now()) / 1000));
-        setPinErrorMessage(`Too many incorrect attempts. Locked for ${waitSecs}s.`);
-      } else {
-        setPinErrorMessage("Incorrect PIN. Please try again.");
-      }
+      setPinErrorMessage("Incorrect PIN. Please try again.");
     }
   };
 
@@ -1007,6 +1201,9 @@ export default function AuthenticatorScreen() {
           Alert.alert("Authorization Denied", "Sign-in request denied.");
         }
       } else {
+        if (res.status === 409 || res.status === 410) {
+          setPendingChallenge(null);
+        }
         Alert.alert("Verification Error", json.message || "Failed to process authorization.");
       }
     } catch {
@@ -1014,158 +1211,6 @@ export default function AuthenticatorScreen() {
     } finally {
       setRespondingChallenge(false);
     }
-  };
-
-  const resolveSecretIdentity = async (candidateSecret: string) => {
-    if (candidateSecret.length < 8) return;
-    setIsResolvingSecret(true);
-    try {
-      const res = await fetch(`${API_BASE_URL}/api/mfa/resolve-secret?secret=${encodeURIComponent(candidateSecret)}`);
-      const json = await res.json();
-      if (json.success && json.data) {
-        if (json.data.email) {
-          setAccountName(json.data.email);
-        }
-        if (json.data.issuer) {
-          setAccountIssuer(json.data.issuer);
-        }
-        setResolvedIdentity(`${json.data.email} (${json.data.issuer || "Sentinel IAM"})`);
-      } else {
-        setResolvedIdentity(null);
-      }
-    } catch {
-      setResolvedIdentity(null);
-    } finally {
-      setIsResolvingSecret(false);
-    }
-  };
-
-  // Secret key input validator & URI parser
-  const handleSecretKeyChange = (text: string) => {
-    // Detect otpauth:// URI pasted in the secret key field
-    if (text.trim().toLowerCase().startsWith("otpauth://")) {
-      const parsed = parseOtpAuthUri(text);
-      if (parsed) {
-        setSecretKey(parsed.secret);
-        if (parsed.accountName) setAccountName(parsed.accountName);
-        if (parsed.issuer) setAccountIssuer(parsed.issuer);
-        setManualValidationError(null);
-        setResolvedIdentity(
-          `${parsed.accountName || "Enrolled Account"}${parsed.issuer ? ` (${parsed.issuer})` : ""}`
-        );
-        return;
-      }
-    }
-
-    const clean = normalizeBase32Secret(text);
-    setSecretKey(clean);
-
-    if (clean.length > 0) {
-      if (!/^[A-Z2-7]+=*$/.test(clean)) {
-        setManualValidationError("Base32 keys must only contain letters A-Z and digits 2-7.");
-        setResolvedIdentity(null);
-      } else if (clean.length < 8) {
-        setManualValidationError("Base32 keys must be at least 8 characters long.");
-        setResolvedIdentity(null);
-      } else {
-        setManualValidationError(null);
-        if (resolveDebounceRef.current) {
-          clearTimeout(resolveDebounceRef.current);
-        }
-        resolveDebounceRef.current = setTimeout(() => {
-          resolveSecretIdentity(clean);
-        }, 500);
-      }
-    } else {
-      if (resolveDebounceRef.current) {
-        clearTimeout(resolveDebounceRef.current);
-      }
-      setManualValidationError(null);
-      setResolvedIdentity(null);
-    }
-  };
-
-  const handleAddAccount = async (name?: string, secret?: string, issuer?: string) => {
-    const cleanSecret = normalizeBase32Secret(secret || secretKey);
-    let cleanName = (name || accountName).trim();
-    let cleanIssuer = (issuer || accountIssuer).trim();
-
-    if (!cleanSecret) {
-      Alert.alert("Input Error", "Secret Key is required.");
-      return;
-    }
-
-    if (!/^[A-Z2-7]+=*$/.test(cleanSecret) || cleanSecret.length < 8) {
-      Alert.alert("Invalid Key", "Secret Key must be a valid Base32 string (A-Z, 2-7, min 8 characters).");
-      return;
-    }
-
-    if (accounts.some((acc) => normalizeBase32Secret(acc.secret) === cleanSecret)) {
-      Alert.alert("Duplicate Account", "This 2FA secret key is already enrolled in your vault.");
-      return;
-    }
-
-    // Auto-resolve identity from security gateway if name is not set
-    if (!cleanName) {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 4000);
-        const res = await fetch(
-          `${API_BASE_URL}/api/mfa/resolve-secret?secret=${encodeURIComponent(cleanSecret)}`,
-          { signal: controller.signal }
-        );
-        clearTimeout(timer);
-        const json = await res.json();
-        if (json.success && json.data) {
-          if (json.data.email) cleanName = json.data.email;
-          if (json.data.issuer && !cleanIssuer) cleanIssuer = json.data.issuer;
-        }
-      } catch {
-      }
-    }
-
-    if (!cleanName) {
-      cleanName = `Sentinel Account (${cleanSecret.slice(-4)})`;
-    }
-    if (!cleanIssuer) {
-      cleanIssuer = "Sentinel IAM";
-    }
-
-    const newAccount: TotpAccount = {
-      id: Date.now().toString(),
-      name: cleanName,
-      secret: cleanSecret,
-      issuer: cleanIssuer || undefined,
-      createdAt: Date.now(),
-    };
-
-    setAccounts((prev) => {
-      const updated = [newAccount, ...prev];
-      saveAccountsToVault(updated).catch(() => {});
-      return updated;
-    });
-    setAccountName("");
-    setAccountIssuer("");
-    setSecretKey("");
-    setResolvedIdentity(null);
-    setManualValidationError(null);
-    setShowScanner(false);
-    handleSelectTab("CODES");
-
-    recordMobileTelemetry({
-      actionType: "ENROLL_KEY_MANUAL",
-      details: `User enrolled 2FA key for ${cleanName}${cleanIssuer ? ` (${cleanIssuer})` : ""}`,
-      userEmail: cleanName,
-    });
-
-    recordAuditLog({
-      eventType: "ACCOUNT_PAIRED",
-      title: "Account Key Paired",
-      details: `Enrolled TOTP secret (${cleanIssuer || "Sentinel IAM"})`,
-      account: cleanName,
-    }).then((log) => setAuditLogs((prev) => [log, ...prev]));
-
-    Alert.alert("Account Paired", `Successfully enrolled 2FA for ${cleanName}`);
   };
 
   const handleInitiateDelete = (account: TotpAccount, e?: any) => {
@@ -1177,6 +1222,8 @@ export default function AuthenticatorScreen() {
     setActivityAccount(account);
     setServerActivityLogs([]);
     setActivityError(null);
+    setModalActivityQuery("");
+    setModalActivityPage(1);
 
     if (!account.name || !account.name.includes("@") || !deviceUuid) {
       setActivityError("Server activity is available for Sentinel email-bound accounts.");
@@ -1190,7 +1237,7 @@ export default function AuthenticatorScreen() {
         email: account.name.trim().toLowerCase(),
         totpCode,
         deviceUuid,
-        limit: 25,
+        limit: 100,
       });
       if (res.success && Array.isArray(res.data)) {
         setServerActivityLogs(res.data);
@@ -1246,398 +1293,655 @@ export default function AuthenticatorScreen() {
     });
   };
 
-  const handleOpenScanner = async () => {
-    if (!permission?.granted) {
-      const res = await requestPermission();
-      if (!res.granted) {
-        Alert.alert(
-          "Camera Permission Required",
-          "Camera access is required to scan QR codes for pairing."
-        );
-        return;
-      }
-    }
-    scanLockRef.current = false;
-    setShowScanner(true);
-    recordMobileTelemetry({
-      actionType: "OPEN_SCANNER",
-      details: "User opened QR code camera scanner",
-    });
-  };
-
-  const handleBarcodeScanned = ({ data }: { data: string }) => {
-    if (!data || scanLockRef.current) return;
-    scanLockRef.current = true;
-
-    // Handle otpauth://totp/URI format
-    if (data.trim().toLowerCase().startsWith("otpauth://")) {
-      const parsed = parseOtpAuthUri(data);
-      if (parsed) {
-        const displayName = parsed.accountName || parsed.issuer || "Sentinel Account";
-        handleAddAccount(displayName, parsed.secret, parsed.issuer);
-        return;
-      }
-    }
-
-    // Direct Base32 key fallback: pass empty name so handleAddAccount can auto-resolve identity from backend
-    const cleanSecret = normalizeBase32Secret(data);
-    if (cleanSecret.length >= 8 && /^[A-Z2-7]+$/.test(cleanSecret)) {
-      handleAddAccount("", cleanSecret, "");
-    } else {
-      setShowScanner(false);
-      Alert.alert("Invalid QR Code", "Scanned code does not contain a valid Base32 2FA secret.");
-    }
-  };
-
   const progressPercent = Math.max(0, Math.min(100, (remainingSeconds / 30) * 100));
 
-  const renderPasscodesTab = () => (
-    visibleAccounts.length > 0 ? (
-      <FlatList
-        data={visibleAccounts}
-        keyExtractor={(item, index) => item.id || `${item.name}-${item.secret}-${index}`}
-        contentContainerStyle={styles.listContentWithDock}
-        showsVerticalScrollIndicator={false}
-        ListHeaderComponent={
-          <>
-            {clockDriftSeconds > 15 && (
-              <View style={styles.driftWarningBanner}>
-                <Text style={styles.driftWarningText}>
-                  CLOCK DRIFT DETECTED ({clockDriftSeconds}s): TOTP codes may be rejected. Enable automatic network time in device settings.
-                </Text>
-              </View>
-            )}
-            {pendingChallenge && isChallengeMinimized && (
-              <TouchableOpacity
-                style={styles.minimizedChallengeBanner}
-                onPress={() => setIsChallengeMinimized(false)}
-              >
-                <Text style={styles.minimizedChallengeText}>
-                  PENDING SIGN-IN REQUEST FOR {pendingChallenge.email.toUpperCase()} — TAP TO REVIEW
-                </Text>
-              </TouchableOpacity>
-            )}
-          </>
-        }
-        renderItem={({ item }) => {
-          let code = "------";
-          try {
-            code = generateTotp(item.secret);
-          } catch {
-            code = "------";
-          }
-          const formattedCode =
-            code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code;
-          const isCopied = copiedCodeId === item.id;
+  const formatServerTime = (value: string | null) => {
+    if (!value) return "unknown";
+    return value.replace("T", " ").slice(0, 16);
+  };
 
-          return (
-            <TouchableOpacity
-              activeOpacity={0.88}
-              style={[styles.accountCard, isCopied && styles.accountCardCopied]}
-              onPress={() => handleCopyCode(item.id, code)}
-            >
-              {/* Header: Issuer + Algorithm badge */}
-              <View style={styles.accountTopRow}>
-                <View style={styles.accountIdentityGroup}>
-                  <Text style={styles.accountName} numberOfLines={1}>
-                    {item.name}
-                  </Text>
-                  {item.issuer && (
-                    <View style={styles.issuerBadge}>
-                      <Text style={styles.issuerBadgeText}>{item.issuer.toUpperCase()}</Text>
-                    </View>
-                  )}
-                  {(item.status === "REVOKED" || item.status === "UNLINKED") && (
-                    <View style={styles.revokedBadge}>
-                      <Text style={styles.revokedBadgeText}>
-                        {item.status === "REVOKED" ? "DEVICE UNBOUND" : "MFA DISABLED"}
-                      </Text>
-                    </View>
-                  )}
-                </View>
-                <View style={styles.protocolBadge}>
-                  <Text style={styles.protocolBadgeText}>SHA-1 / 30S</Text>
-                </View>
-              </View>
-
-              {/* Middle: Large Monospace Passcode & Quick Action */}
-              <View style={styles.tokenRow}>
-                <Text style={styles.totpToken}>{formattedCode}</Text>
-                <View style={[styles.copyPill, isCopied && styles.copyPillActive]}>
-                  <Text style={[styles.copyPillText, isCopied && styles.copyPillTextActive]}>
-                    {isCopied ? "COPIED" : "TAP TO COPY"}
-                  </Text>
-                </View>
-              </View>
-
-              {/* Footer: Per-Card Synchronized Progress Line & Remaining Seconds */}
-              <View style={styles.cardProgressRow}>
-                <View style={styles.cardProgressTrack}>
-                  <View style={[styles.cardProgressBar, { width: `${progressPercent}%` }]} />
-                </View>
-                <Text style={styles.cardSecondsText}>{remainingSeconds}s</Text>
-              </View>
-
-              {/* Bottom Utility Row */}
-              <View style={styles.cardUtilityRow}>
-                <Text style={styles.secretHintText} numberOfLines={1}>
-                  KEY: {item.secret.slice(0, 4)}••••••••{item.secret.slice(-4)}
-                </Text>
-                <View style={styles.cardActionsGroup}>
-                  <TouchableOpacity
-                    style={styles.cardActivityBtn}
-                    onPress={(e) => {
-                      e?.stopPropagation?.();
-                      handleOpenAccountActivity(item);
-                    }}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    accessibilityLabel={`Activity for ${item.name}`}
-                  >
-                    <Text style={styles.cardActivityBtnText}>ACTIVITY</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.cardDeleteBtn}
-                    onPress={(e) => handleInitiateDelete(item, e)}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    accessibilityLabel={`Remove ${item.name}`}
-                  >
-                    <Text style={styles.cardDeleteBtnText}>UNBIND</Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-            </TouchableOpacity>
-          );
-        }}
-      />
-    ) : (
-      <ScrollView
-        style={styles.pageContentFlex}
-        contentContainerStyle={styles.onboardingContainer}
-        showsVerticalScrollIndicator={false}
-      >
-        <View style={styles.welcomeCard}>
-          <View style={styles.welcomeIconShield} />
-          <Text style={styles.welcomeTitle}>SENTINEL AUTHENTICATOR</Text>
-          <Text style={styles.welcomeDescription}>
-            Enterprise-grade Identity and Multi-Factor Authentication. Your device functions as a physical possession factor protected by hardware Keystore cryptography.
-          </Text>
-
-          <View style={styles.welcomeActionsGroup}>
-            <TouchableOpacity
-              style={styles.welcomePrimaryBtn}
-              onPress={() => handleSelectTab("PAIR")}
-            >
-              <Text style={styles.welcomePrimaryBtnText}>+ PAIR ACCOUNT KEY</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.welcomePortalBtn}
-              onPress={() => openPortalUrl(PORTAL_URL)}
-            >
-              <Text style={styles.welcomePortalBtnText}>OPEN SENTINEL WEB PORTAL</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        <View style={styles.instructionCard}>
-          <Text style={styles.instructionHeading}>SETUP INSTRUCTIONS</Text>
-          <Text style={styles.instructionStep}>
-            1. Log in to the Sentinel Web Portal at web-beta-orcin-33.vercel.app.
-          </Text>
-          <Text style={styles.instructionStep}>
-            2. Go to your User Dashboard and select "Pair Mobile Authenticator".
-          </Text>
-          <Text style={styles.instructionStep}>
-            3. Tap "+ PAIR KEY" in the bottom dock and scan your enrollment QR code.
-          </Text>
-        </View>
-      </ScrollView>
-    )
-  );
-
-  const renderPairKeyTab = () => (
+  const renderDevicesTab = () => (
     <ScrollView
       style={styles.pageContentFlex}
       contentContainerStyle={styles.scrollPaddingWithDock}
       showsVerticalScrollIndicator={false}
     >
-      <View style={styles.enrollmentCard}>
-        <View style={styles.enrollmentHeader}>
-          <Text style={styles.enrollmentTitle}>ENROLL 2FA KEY</Text>
-          <View style={styles.segmentContainer}>
-            <TouchableOpacity
-              style={[styles.segmentTab, enrollmentTab === "SCAN" && styles.segmentTabActive]}
-              onPress={() => setEnrollmentTab("SCAN")}
-            >
-              <Text
-                style={[
-                  styles.segmentTabText,
-                  enrollmentTab === "SCAN" && styles.segmentTabTextActive,
-                ]}
-              >
-                SCAN QR
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.segmentTab, enrollmentTab === "MANUAL" && styles.segmentTabActive]}
-              onPress={() => setEnrollmentTab("MANUAL")}
-            >
-              <Text
-                style={[
-                  styles.segmentTabText,
-                  enrollmentTab === "MANUAL" && styles.segmentTabTextActive,
-                ]}
-              >
-                MANUAL
-              </Text>
-            </TouchableOpacity>
-          </View>
+      <View style={styles.securitySectionCard}>
+        <View style={styles.auditHeaderRow}>
+          <Text style={styles.securitySectionTitle}>MY DEVICES</Text>
+          <TouchableOpacity style={styles.pinChangeButton} onPress={loadBoundDevices}>
+            <Text style={styles.pinChangeButtonText}>{devicesLoading ? "LOADING..." : "REFRESH"}</Text>
+          </TouchableOpacity>
         </View>
+        <Text style={styles.securitySectionSubtitle}>
+          {activeSessionUser
+            ? `Phones that can approve sign-ins for ${activeSessionUser.email}.`
+            : "Sign in to see your devices."}
+        </Text>
 
-        {enrollmentTab === "SCAN" ? (
-          <View>
-            <Text style={styles.modeDescriptionText}>
-              Scan an enrollment QR code directly from the Sentinel Web Portal to automatically pair via the otpauth standard.
-            </Text>
-            <TouchableOpacity style={styles.primaryScanButton} onPress={handleOpenScanner}>
-              <Text style={styles.primaryScanButtonText}>LAUNCH CAMERA SCANNER</Text>
-            </TouchableOpacity>
-          </View>
+        {devicesError && (
+          <Text style={{ color: themeColors.danger, fontSize: 11, marginBottom: 8 }}>{devicesError}</Text>
+        )}
+
+        {boundDevices.length === 0 ? (
+          <Text style={styles.emptyAuditText}>
+            {devicesLoading ? "Loading devices..." : "No devices linked yet."}
+          </Text>
         ) : (
-          <View>
-            <Text style={styles.modeDescriptionText}>
-              Paste your Base32 pairing key from Sentinel IAM. Account identity and company are resolved automatically.
-            </Text>
-
-            <TextInput
-              style={[
-                styles.inputField,
-                manualValidationError ? styles.inputFieldError : null,
-              ]}
-              placeholder="Base32 Secret Key (e.g. IUMWBTWCDVSRBL...)"
-              placeholderTextColor="#64748b"
-              value={secretKey}
-              onChangeText={handleSecretKeyChange}
-              autoCapitalize="characters"
-              autoCorrect={false}
-            />
-
-            {isResolvingSecret && (
-              <View style={styles.resolvingBox}>
-                <Text style={styles.resolvingText}>Resolving identity from security gateway...</Text>
+          boundDevices.map((d) => {
+            const isThisDevice = deviceUuid !== null && d.deviceUuid === deviceUuid;
+            const confirming = confirmRemoveUuid === d.deviceUuid;
+            const removing = removingDeviceUuid === d.deviceUuid;
+            return (
+              <View
+                key={d.deviceUuid}
+                style={{ paddingVertical: 10, borderTopWidth: 1, borderTopColor: themeColors.borderSubtle }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                  <View style={{ flex: 1, paddingRight: 8 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
+                      <Text
+                        style={{ color: themeColors.textPrimary, fontSize: 13, fontWeight: "700", marginRight: 6 }}
+                        numberOfLines={1}
+                      >
+                        {d.deviceName || "Unnamed device"}
+                      </Text>
+                      {isThisDevice && (
+                        <View style={styles.issuerBadge}>
+                          <Text style={styles.issuerBadgeText}>THIS DEVICE</Text>
+                        </View>
+                      )}
+                    </View>
+                    <Text style={{ color: themeColors.textMuted, fontSize: 11, marginTop: 2 }}>
+                      {(d.platform || "unknown").toUpperCase()} | Last seen {formatServerTime(d.lastSeenAt)}
+                    </Text>
+                  </View>
+                  {!confirming && (
+                    <TouchableOpacity
+                      style={styles.cardDeleteBtn}
+                      onPress={() => setConfirmRemoveUuid(d.deviceUuid)}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    >
+                      <Text style={styles.cardDeleteBtnText}>REMOVE</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+                {confirming && (
+                  <View style={{ flexDirection: "row", alignItems: "center", marginTop: 8 }}>
+                    <Text style={{ flex: 1, color: themeColors.textSecondary, fontSize: 11, paddingRight: 8 }}>
+                      {isThisDevice
+                        ? "Remove this phone? It will stop getting sign-in requests."
+                        : "Remove this device?"}
+                    </Text>
+                    <TouchableOpacity
+                      style={[styles.cardDeleteBtn, { marginRight: 8 }]}
+                      disabled={removing}
+                      onPress={() => handleRemoveBoundDevice(d)}
+                    >
+                      <Text style={styles.cardDeleteBtnText}>{removing ? "REMOVING..." : "YES, REMOVE"}</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={styles.cardActivityBtn} onPress={() => setConfirmRemoveUuid(null)}>
+                      <Text style={styles.cardActivityBtnText}>CANCEL</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
               </View>
-            )}
-
-            {resolvedIdentity && (
-              <View style={styles.resolvedIdentityBox}>
-                <Text style={styles.resolvedIdentityText}>Account Identified: {resolvedIdentity}</Text>
-              </View>
-            )}
-
-            {manualValidationError && (
-              <View style={styles.validationErrorBox}>
-                <Text style={styles.validationErrorText}>{manualValidationError}</Text>
-              </View>
-            )}
-
-            <TextInput
-              style={styles.inputField}
-              placeholder="Account Email (Auto-detected)"
-              placeholderTextColor="#64748b"
-              value={accountName}
-              onChangeText={setAccountName}
-              autoCapitalize="none"
-              autoCorrect={false}
-            />
-            <TextInput
-              style={styles.inputField}
-              placeholder="Issuer Organization (Auto-detected)"
-              placeholderTextColor="#64748b"
-              value={accountIssuer}
-              onChangeText={setAccountIssuer}
-              autoCapitalize="words"
-              autoCorrect={false}
-            />
-
-            <TouchableOpacity
-              style={styles.addKeyButton}
-              onPress={() => handleAddAccount()}
-            >
-              <Text style={styles.addKeyButtonText}>ENROLL ACCOUNT KEY</Text>
-            </TouchableOpacity>
-          </View>
+            );
+          })
         )}
       </View>
     </ScrollView>
   );
 
-  const renderSystemTab = () => (
+  const ACTIVITY_PAGE_SIZE = 5;
+
+  const filteredPersonalLogs = useMemo(
+    () =>
+      filterServerLogs(personalLogs, {
+        query: personalLogsQuery,
+        category: personalLogsCategory,
+        severity: personalLogsSeverity,
+      }),
+    [personalLogs, personalLogsQuery, personalLogsCategory, personalLogsSeverity]
+  );
+
+  const personalPagination = useMemo(
+    () => paginateItems(filteredPersonalLogs, personalLogsPage, ACTIVITY_PAGE_SIZE),
+    [filteredPersonalLogs, personalLogsPage]
+  );
+
+  const filteredLocalLogs = useMemo(
+    () =>
+      filterLocalAuditLogs(auditLogs, {
+        group: localLogsGroup,
+      }),
+    [auditLogs, localLogsGroup]
+  );
+
+  const localPagination = useMemo(
+    () => paginateItems(filteredLocalLogs, localLogsPage, ACTIVITY_PAGE_SIZE),
+    [filteredLocalLogs, localLogsPage]
+  );
+
+  const filteredModalLogs = useMemo(
+    () =>
+      filterServerLogs(serverActivityLogs, {
+        query: modalActivityQuery,
+      }),
+    [serverActivityLogs, modalActivityQuery]
+  );
+
+  const modalPagination = useMemo(
+    () => paginateItems(filteredModalLogs, modalActivityPage, ACTIVITY_PAGE_SIZE),
+    [filteredModalLogs, modalActivityPage]
+  );
+
+  const serverCategoryChips: { value: ServerCategoryFilter; label: string }[] = [
+    { value: "ALL", label: "All" },
+    { value: "AUTH", label: "Auth" },
+    { value: "MFA", label: "MFA" },
+    { value: "SSO", label: "SSO" },
+    { value: "ADMIN", label: "Admin" },
+    { value: "TELEMETRY", label: "Telemetry" },
+  ];
+
+  const serverSeverityChips: { value: ServerSeverityFilter; label: string }[] = [
+    { value: "ALL", label: "All Levels" },
+    { value: "INFO", label: "Info" },
+    { value: "WARN", label: "Warnings" },
+    { value: "ALERT", label: "Alerts" },
+  ];
+
+  const localGroupChips: { value: LocalEventGroupFilter; label: string }[] = [
+    { value: "ALL", label: "All" },
+    { value: "APPROVED", label: "Approved" },
+    { value: "DENIED", label: "Denied" },
+    { value: "PAIRING", label: "Pairing" },
+    { value: "VAULT", label: "Vault & PIN" },
+  ];
+
+  const renderLogsFooter = () => (
+    <View style={{ marginTop: 6 }}>
+      <View style={styles.securitySectionCard}>
+        <View style={styles.auditHeaderRow}>
+          <Text style={styles.securitySectionTitle}>ACTIVITY</Text>
+          <TouchableOpacity
+            style={styles.pinChangeButton}
+            onPress={() => loadPersonalLogsForAccount(activeSessionUser)}
+          >
+            <Text style={styles.pinChangeButtonText}>
+              {personalLogsLoading ? "LOADING..." : "REFRESH"}
+            </Text>
+          </TouchableOpacity>
+        </View>
+        <Text style={styles.securitySectionSubtitle}>
+          {activeSessionUser
+            ? `Recent sign-ins and changes for ${activeSessionUser.email}.`
+            : "Sign in to see activity."}
+        </Text>
+
+        {personalLogsError && (
+          <Text style={{ color: "#fb7185", fontSize: 11, marginBottom: 8 }}>{personalLogsError}</Text>
+        )}
+
+        {personalLogs.length > 0 && (
+          <>
+            <View style={styles.activitySearchRow}>
+              <TextInput
+                style={styles.activitySearchInput}
+                placeholder="Search action, IP, target, device..."
+                placeholderTextColor={themeColors.textMuted}
+                value={personalLogsQuery}
+                onChangeText={(text) => {
+                  setPersonalLogsQuery(text);
+                  setPersonalLogsPage(1);
+                }}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+              {personalLogsQuery.length > 0 && (
+                <TouchableOpacity
+                  style={styles.activityClearBtn}
+                  onPress={() => {
+                    setPersonalLogsQuery("");
+                    setPersonalLogsPage(1);
+                  }}
+                >
+                  <Text style={styles.activityClearBtnText}>CLEAR</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.activityChipRow}
+            >
+              {serverCategoryChips.map((chip) => {
+                const active = personalLogsCategory === chip.value;
+                return (
+                  <TouchableOpacity
+                    key={chip.value}
+                    style={[styles.activityChip, active && styles.activityChipActive]}
+                    onPress={() => {
+                      setPersonalLogsCategory(chip.value);
+                      setPersonalLogsPage(1);
+                    }}
+                  >
+                    <Text style={[styles.activityChipText, active && styles.activityChipTextActive]}>
+                      {chip.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.activityChipRow}
+            >
+              {serverSeverityChips.map((chip) => {
+                const active = personalLogsSeverity === chip.value;
+                return (
+                  <TouchableOpacity
+                    key={chip.value}
+                    style={[styles.activityChip, active && styles.activityChipActive]}
+                    onPress={() => {
+                      setPersonalLogsSeverity(chip.value);
+                      setPersonalLogsPage(1);
+                    }}
+                  >
+                    <Text style={[styles.activityChipText, active && styles.activityChipTextActive]}>
+                      {chip.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          </>
+        )}
+
+        {personalPagination.pageItems.length > 0 ? (
+          <>
+            <View style={styles.auditList}>
+              {personalPagination.pageItems.map((log) => (
+                <View key={log.id} style={styles.auditItem}>
+                  <View style={styles.auditTopRow}>
+                    <View style={styles.auditTypeBadge}>
+                      <Text style={styles.auditTypeBadgeText}>{log.actionType}</Text>
+                    </View>
+                    <Text style={styles.auditTimeText}>{log.createdAt}</Text>
+                  </View>
+                  <Text style={styles.auditItemDetails}>{log.details || log.actionType}</Text>
+                  <Text style={styles.auditItemOrigin}>
+                    IP: {log.ipAddress || "N/A"} | Target: {log.targetResource || "N/A"}
+                  </Text>
+                  <Text style={styles.auditItemAccount}>
+                    Device: {log.userAgent || "Unknown device"}
+                  </Text>
+                </View>
+              ))}
+            </View>
+
+            {personalPagination.totalItems > ACTIVITY_PAGE_SIZE && (
+              <View style={styles.paginationRow}>
+                <TouchableOpacity
+                  style={[
+                    styles.paginationBtn,
+                    personalPagination.safePage <= 1 && styles.paginationBtnDisabled,
+                  ]}
+                  disabled={personalPagination.safePage <= 1}
+                  onPress={() => setPersonalLogsPage((p) => Math.max(1, p - 1))}
+                >
+                  <Text style={styles.paginationBtnText}>PREV</Text>
+                </TouchableOpacity>
+                <Text style={styles.paginationInfoText}>
+                  Page {personalPagination.safePage} of {personalPagination.totalPages} ({personalPagination.totalItems})
+                </Text>
+                <TouchableOpacity
+                  style={[
+                    styles.paginationBtn,
+                    personalPagination.safePage >= personalPagination.totalPages &&
+                      styles.paginationBtnDisabled,
+                  ]}
+                  disabled={personalPagination.safePage >= personalPagination.totalPages}
+                  onPress={() =>
+                    setPersonalLogsPage((p) => Math.min(personalPagination.totalPages, p + 1))
+                  }
+                >
+                  <Text style={styles.paginationBtnText}>NEXT</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+          </>
+        ) : (
+          <Text style={styles.emptyAuditText}>
+            {personalLogsLoading
+              ? "Loading account activity..."
+              : personalLogs.length > 0
+              ? "No activity matches the selected filters."
+              : "No activity yet."}
+          </Text>
+        )}
+      </View>
+
+      {/* Local log for this phone */}
+      <View style={styles.securitySectionCard}>
+        <View style={styles.auditHeaderRow}>
+          <Text style={styles.securitySectionTitle}>ON THIS PHONE</Text>
+        </View>
+        <Text style={styles.securitySectionSubtitle}>
+          Sign-in approvals, denials and lock events on this phone.
+        </Text>
+
+        {auditLogs.length > 0 && (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.activityChipRow}
+          >
+            {localGroupChips.map((chip) => {
+              const active = localLogsGroup === chip.value;
+              return (
+                <TouchableOpacity
+                  key={chip.value}
+                  style={[styles.activityChip, active && styles.activityChipActive]}
+                  onPress={() => {
+                    setLocalLogsGroup(chip.value);
+                    setLocalLogsPage(1);
+                  }}
+                >
+                  <Text style={[styles.activityChipText, active && styles.activityChipTextActive]}>
+                    {chip.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+        )}
+
+        {localPagination.pageItems.length > 0 ? (
+          <>
+            <View style={styles.auditList}>
+              {localPagination.pageItems.map((log) => {
+                const dateStr = new Date(log.timestamp).toLocaleTimeString("en-US", {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                  second: "2-digit",
+                  hour12: true,
+                });
+                const isApproval = log.eventType === "LOGIN_APPROVED";
+                const isDenial = log.eventType === "LOGIN_DENIED";
+                const isPair = log.eventType === "ACCOUNT_PAIRED";
+
+                return (
+                  <View key={log.id} style={styles.auditItem}>
+                    <View style={styles.auditTopRow}>
+                      <View
+                        style={[
+                          styles.auditTypeBadge,
+                          isApproval && styles.auditTypeBadgeSuccess,
+                          isDenial && styles.auditTypeBadgeDanger,
+                          isPair && styles.auditTypeBadgeInfo,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.auditTypeBadgeText,
+                            isApproval && styles.auditTypeBadgeTextSuccess,
+                            isDenial && styles.auditTypeBadgeTextDanger,
+                            isPair && styles.auditTypeBadgeTextInfo,
+                          ]}
+                        >
+                          {log.eventType.replace(/_/g, " ")}
+                        </Text>
+                      </View>
+                      <Text style={styles.auditTimeText}>{dateStr}</Text>
+                    </View>
+                    <Text style={styles.auditItemTitle}>{log.title}</Text>
+                    <Text style={styles.auditItemDetails}>{log.details}</Text>
+                    {log.origin ? (
+                      <Text style={styles.auditItemOrigin}>ORIGIN: {log.origin}</Text>
+                    ) : null}
+                    {log.account ? (
+                      <Text style={styles.auditItemAccount}>IDENTITY: {log.account}</Text>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+
+            {localPagination.totalItems > ACTIVITY_PAGE_SIZE && (
+              <View style={styles.paginationRow}>
+                <TouchableOpacity
+                  style={[
+                    styles.paginationBtn,
+                    localPagination.safePage <= 1 && styles.paginationBtnDisabled,
+                  ]}
+                  disabled={localPagination.safePage <= 1}
+                  onPress={() => setLocalLogsPage((p) => Math.max(1, p - 1))}
+                >
+                  <Text style={styles.paginationBtnText}>PREV</Text>
+                </TouchableOpacity>
+                <Text style={styles.paginationInfoText}>
+                  Page {localPagination.safePage} of {localPagination.totalPages} ({localPagination.totalItems})
+                </Text>
+                <TouchableOpacity
+                  style={[
+                    styles.paginationBtn,
+                    localPagination.safePage >= localPagination.totalPages &&
+                      styles.paginationBtnDisabled,
+                  ]}
+                  disabled={localPagination.safePage >= localPagination.totalPages}
+                  onPress={() =>
+                    setLocalLogsPage((p) => Math.min(localPagination.totalPages, p + 1))
+                  }
+                >
+                  <Text style={styles.paginationBtnText}>NEXT</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+          </>
+        ) : (
+          <View style={styles.emptyAuditBox}>
+            <Text style={styles.emptyAuditText}>
+              {auditLogs.length > 0 ? "No phone events match the selected filter." : "Nothing yet."}
+            </Text>
+          </View>
+        )}
+      </View>
+    </View>
+  );
+
+  const renderSecretKeyTab = () => (
+    <FlatList
+      data={visibleAccounts}
+      keyExtractor={(item, index) => item.id || `${item.name}-${item.secret}-${index}`}
+      contentContainerStyle={styles.listContentWithDock}
+      showsVerticalScrollIndicator={false}
+      ListHeaderComponent={
+        <>
+          {clockDriftSeconds > 15 && (
+            <View style={styles.driftWarningBanner}>
+              <Text style={styles.driftWarningText}>
+                CLOCK DRIFT DETECTED ({clockDriftSeconds}s): TOTP codes may be rejected. Enable automatic network time in device settings.
+              </Text>
+            </View>
+          )}
+          {pendingChallenge && isChallengeMinimized && (
+            <TouchableOpacity
+              style={styles.minimizedChallengeBanner}
+              onPress={() => setIsChallengeMinimized(false)}
+            >
+              <Text style={styles.minimizedChallengeText}>
+                PENDING SIGN-IN REQUEST FOR {pendingChallenge.email.toUpperCase()} — TAP TO REVIEW
+              </Text>
+            </TouchableOpacity>
+          )}
+        </>
+      }
+      renderItem={({ item }) => {
+        let code = "------";
+        try {
+          code = generateTotp(item.secret);
+        } catch {
+          code = "------";
+        }
+        const formattedCode =
+          code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code;
+        const isCopied = copiedCodeId === item.id;
+
+        return (
+          <TouchableOpacity
+            activeOpacity={0.88}
+            style={[styles.accountCard, isCopied && styles.accountCardCopied]}
+            onPress={() => handleCopyCode(item.id, code)}
+          >
+            {/* Header: Issuer + Algorithm badge */}
+            <View style={styles.accountTopRow}>
+              <View style={styles.accountIdentityGroup}>
+                <Text style={styles.accountName} numberOfLines={1}>
+                  {item.name}
+                </Text>
+                {item.issuer && (
+                  <View style={styles.issuerBadge}>
+                    <Text style={styles.issuerBadgeText}>{item.issuer.toUpperCase()}</Text>
+                  </View>
+                )}
+                {(item.status === "REVOKED" || item.status === "UNLINKED") && (
+                  <View style={styles.revokedBadge}>
+                    <Text style={styles.revokedBadgeText}>
+                      {item.status === "REVOKED" ? "DEVICE UNBOUND" : "MFA DISABLED"}
+                    </Text>
+                  </View>
+                )}
+              </View>
+              <View style={styles.protocolBadge}>
+                <Text style={styles.protocolBadgeText}>SHA-1 / 30S</Text>
+              </View>
+            </View>
+
+            {/* Middle: Large Monospace Passcode & Quick Action */}
+            <View style={styles.tokenRow}>
+              <Text style={styles.totpToken}>{formattedCode}</Text>
+              <View style={[styles.copyPill, isCopied && styles.copyPillActive]}>
+                <Text style={[styles.copyPillText, isCopied && styles.copyPillTextActive]}>
+                  {isCopied ? "COPIED" : "TAP TO COPY"}
+                </Text>
+              </View>
+            </View>
+
+            {/* Footer: Per-Card Synchronized Progress Line & Remaining Seconds */}
+            <View style={styles.cardProgressRow}>
+              <View style={styles.cardProgressTrack}>
+                <View style={[styles.cardProgressBar, { width: `${progressPercent}%` }]} />
+              </View>
+              <Text style={styles.cardSecondsText}>{remainingSeconds}s</Text>
+            </View>
+
+            {/* Bottom Utility Row */}
+            <View style={styles.cardUtilityRow}>
+              <Text style={styles.secretHintText} numberOfLines={1}>
+                KEY: {item.secret.slice(0, 4)}••••••••{item.secret.slice(-4)}
+              </Text>
+              <View style={styles.cardActionsGroup}>
+                <TouchableOpacity
+                  style={styles.cardActivityBtn}
+                  onPress={(e) => {
+                    e?.stopPropagation?.();
+                    handleOpenAccountActivity(item);
+                  }}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  accessibilityLabel={`Activity for ${item.name}`}
+                >
+                  <Text style={styles.cardActivityBtnText}>ACTIVITY</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.cardDeleteBtn}
+                  onPress={(e) => handleInitiateDelete(item, e)}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  accessibilityLabel={`Remove ${item.name}`}
+                >
+                  <Text style={styles.cardDeleteBtnText}>UNBIND</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </TouchableOpacity>
+        );
+      }}
+      ListEmptyComponent={
+        <View style={styles.securitySectionCard}>
+          <Text style={styles.securitySectionTitle}>NO KEY YET</Text>
+          <Text style={styles.securitySectionSubtitle}>
+            {activeSessionUser
+              ? `Turn on MFA for ${activeSessionUser.email} in the Web Portal, then sign out and sign in again. Your key is added automatically.`
+              : "Sign in to get your key."}
+          </Text>
+          <TouchableOpacity style={styles.resourceButton} onPress={() => openPortalUrl(PORTAL_URL)}>
+            <Text style={styles.resourceButtonText}>OPEN WEB PORTAL</Text>
+          </TouchableOpacity>
+        </View>
+      }
+      ListFooterComponent={renderLogsFooter()}
+    />
+  );
+
+  const renderProfileTab = () => (
     <ScrollView
       style={styles.pageContentFlex}
       contentContainerStyle={styles.scrollPaddingWithDock}
       showsVerticalScrollIndicator={false}
     >
       <View style={styles.securitySectionCard}>
-        <Text style={styles.securitySectionTitle}>SECURITY HARDWARE DIAGNOSTICS</Text>
-
-        <View style={styles.securityDetailRow}>
-          <Text style={styles.securityDetailLabel}>Hardware Keystore Enclave</Text>
-          <Text style={[styles.securityDetailValue, { color: isHardwareVault ? "#54f4fc" : "#94a3b8" }]}>
-            {isHardwareVault ? "HARDWARE-BACKED (AES-256)" : "PERSISTENT STORAGE"}
-          </Text>
-        </View>
-
-        <View style={styles.securityDetailRow}>
-          <Text style={styles.securityDetailLabel}>Biometric Sensor</Text>
-          <Text style={[styles.securityDetailValue, { color: hasBiometricHardware ? "#10b981" : "#94a3b8" }]}>
-            {hasBiometricHardware ? `${biometricTypeLabel} DETECTED` : "NOT AVAILABLE"}
-          </Text>
-        </View>
-
-        <View style={styles.securityDetailRow}>
-          <Text style={styles.securityDetailLabel}>Biometric Enrollment</Text>
-          <Text style={[styles.securityDetailValue, { color: biometricEnrolled ? "#10b981" : "#f59e0b" }]}>
-            {biometricEnrolled ? "ENROLLED ON OS" : "NOT ENROLLED"}
-          </Text>
-        </View>
-
-        <View style={styles.securityDetailRow}>
-          <Text style={styles.securityDetailLabel}>Push Verification Channel</Text>
-          <Text style={[styles.securityDetailValue, { color: pushToken ? "#54f4fc" : "#94a3b8" }]}>
-            {pushToken ? "FCM ACTIVE" : "LOCAL MODE"}
-          </Text>
-        </View>
-
-        <View style={styles.securityDetailRow}>
-          <Text style={styles.securityDetailLabel}>Master Security PIN</Text>
-          <Text style={[styles.securityDetailValue, { color: masterPin ? "#10b981" : "#f59e0b" }]}>
-            {masterPin ? "CONFIGURED (HASHED)" : "MANDATORY SETUP"}
-          </Text>
-        </View>
-
-        <View style={styles.securityDetailRow}>
-          <Text style={styles.securityDetailLabel}>Device Identity</Text>
-          <Text style={[styles.securityDetailValue, { color: "#54f4fc" }]} numberOfLines={1}>
-            {deviceLabel} ({deviceUuid ? deviceUuid.slice(0, 12) : "INIT"})
-          </Text>
-        </View>
+        <Text style={styles.securitySectionTitle}>ACCOUNT</Text>
+        {activeSessionUser ? (
+          <>
+            <Text style={{ color: themeColors.textPrimary, fontSize: 16, fontWeight: "800" }}>
+              {activeSessionUser.fullName || activeSessionUser.email}
+            </Text>
+            {activeSessionUser.fullName ? (
+              <Text style={{ color: themeColors.textMuted, fontSize: 12, marginTop: 2 }}>{activeSessionUser.email}</Text>
+            ) : null}
+            {activeSessionUser.company ? (
+              <Text style={{ color: themeColors.textMuted, fontSize: 12, marginTop: 2 }}>{activeSessionUser.company}</Text>
+            ) : null}
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
+              {signedInAccounts.length > 1 && (
+                <TouchableOpacity style={styles.pinChangeButton} onPress={() => setShowAccountSwitcherModal(true)}>
+                  <Text style={styles.pinChangeButtonText}>SWITCH ACCOUNT</Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity
+                style={styles.pinChangeButton}
+                onPress={() => {
+                  setLoginError(null);
+                  setShowAccountLoginModal(true);
+                }}
+              >
+                <Text style={styles.pinChangeButtonText}>+ ADD ACCOUNT</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.cardDeleteBtn} onPress={handleSignOutActive}>
+                <Text style={styles.cardDeleteBtnText}>SIGN OUT</Text>
+              </TouchableOpacity>
+            </View>
+          </>
+        ) : (
+          <Text style={styles.securitySectionSubtitle}>Not signed in.</Text>
+        )}
       </View>
 
       <View style={styles.securitySectionCard}>
-        <Text style={styles.securitySectionTitle}>ACCESS PROTECTION POLICY</Text>
-        <Text style={styles.securitySectionSubtitle}>
-          Require biometric authentication or device PIN whenever opening the app.
-        </Text>
-
+        <Text style={styles.securitySectionTitle}>APP LOCK</Text>
         <TouchableOpacity style={styles.biometricSwitchButton} onPress={handleToggleBiometrics}>
           <View style={styles.switchInfo}>
             <Text style={styles.switchTitle}>
-              {requireBiometrics ? `Enforce ${biometricTypeLabel} App Lock` : "Direct App Access"}
+              {requireBiometrics ? "Lock app on open" : "Open without lock"}
             </Text>
             <Text style={styles.switchDesc}>
               {requireBiometrics
-                ? "Full-screen device authentication gate is required on app launch."
-                : "Application opens directly into passcodes view."}
+                ? "Ask for fingerprint or PIN when opening the app."
+                : "The app opens straight to your codes."}
             </Text>
           </View>
           <View style={[styles.switchPill, requireBiometrics && styles.switchPillActive]}>
@@ -1651,11 +1955,11 @@ export default function AuthenticatorScreen() {
 
         <View style={styles.pinConfigRow}>
           <View style={styles.switchInfo}>
-            <Text style={styles.switchTitle}>Master Security PIN</Text>
+            <Text style={styles.switchTitle}>PIN</Text>
             <Text style={styles.switchDesc}>
               {masterPin
-                ? "Configured fallback security PIN for devices without native biometrics."
-                : "Required fallback security PIN. Must be set up to use app."}
+                ? "Used to unlock the app when fingerprint is not available."
+                : "Set a PIN to unlock the app."}
             </Text>
           </View>
           <TouchableOpacity style={styles.pinChangeButton} onPress={handleStartPinChange}>
@@ -1664,16 +1968,29 @@ export default function AuthenticatorScreen() {
             </Text>
           </TouchableOpacity>
         </View>
+      </View>
+
+      <View style={styles.securitySectionCard}>
+        <Text style={styles.securitySectionTitle}>PREFERENCES</Text>
+        <View style={styles.pinConfigRow}>
+          <View style={styles.switchInfo}>
+            <Text style={styles.switchTitle}>Theme</Text>
+            <Text style={styles.switchDesc}>{themeMode === "dark" ? "Dark mode is on." : "Light mode is on."}</Text>
+          </View>
+          <TouchableOpacity style={styles.pinChangeButton} onPress={handleToggleTheme}>
+            <Text style={styles.pinChangeButtonText}>{themeMode === "dark" ? "LIGHT" : "DARK"}</Text>
+          </TouchableOpacity>
+        </View>
 
         <View style={styles.policyDivider} />
 
         <View style={styles.pinConfigRow}>
           <View style={styles.switchInfo}>
-            <Text style={styles.switchTitle}>Push Alert &amp; Sound Channel</Text>
+            <Text style={styles.switchTitle}>Notifications</Text>
             <Text style={styles.switchDesc}>
               {notificationPermissionGranted
-                ? "Notifications enabled on mfa-alerts channel with default sound."
-                : "Tap Test Alert to grant permission and verify notification sound."}
+                ? "Sign-in requests will ring and vibrate."
+                : "Tap TEST ALERT to allow notifications."}
             </Text>
           </View>
           <TouchableOpacity
@@ -1710,129 +2027,61 @@ export default function AuthenticatorScreen() {
         </View>
       </View>
 
-      {/* Per-Account Server Activity Logs (Password changes, Logins, Device & IP) */}
       <View style={styles.securitySectionCard}>
-        <View style={styles.auditHeaderRow}>
-          <Text style={styles.securitySectionTitle}>ACCOUNT ACTIVITY LOGS</Text>
-          <TouchableOpacity
-            style={styles.pinChangeButton}
-            onPress={() => loadPersonalLogsForAccount(activeSessionUser)}
-          >
-            <Text style={styles.pinChangeButtonText}>
-              {personalLogsLoading ? "LOADING..." : "REFRESH"}
+        <TouchableOpacity style={styles.auditHeaderRow} onPress={() => setShowDeviceDetails((prev) => !prev)}>
+          <Text style={styles.securitySectionTitle}>DEVICE DETAILS</Text>
+          <Text style={styles.pinChangeButtonText}>{showDeviceDetails ? "HIDE" : "SHOW"}</Text>
+        </TouchableOpacity>
+        {showDeviceDetails && (
+          <>
+          <View style={styles.securityDetailRow}>
+            <Text style={styles.securityDetailLabel}>Key storage</Text>
+            <Text style={[styles.securityDetailValue, { color: isHardwareVault ? "#54f4fc" : "#94a3b8" }]}>
+              {isHardwareVault ? "SECURE HARDWARE" : "APP STORAGE"}
             </Text>
-          </TouchableOpacity>
-        </View>
-        <Text style={styles.securitySectionSubtitle}>
-          {activeSessionUser
-            ? `Server activity for ${activeSessionUser.email} — logins, password changes, device info, and IP addresses.`
-            : "Sign in to view your account activity logs."}
-        </Text>
-
-        {personalLogsError && (
-          <Text style={{ color: "#fb7185", fontSize: 11, marginBottom: 8 }}>{personalLogsError}</Text>
-        )}
-
-        {personalLogs.length > 0 ? (
-          <View style={styles.auditList}>
-            {personalLogs.slice(0, 20).map((log) => (
-              <View key={log.id} style={styles.auditItem}>
-                <View style={styles.auditTopRow}>
-                  <View style={styles.auditTypeBadge}>
-                    <Text style={styles.auditTypeBadgeText}>{log.actionType}</Text>
-                  </View>
-                  <Text style={styles.auditTimeText}>{log.createdAt}</Text>
-                </View>
-                <Text style={styles.auditItemDetails}>{log.details || log.actionType}</Text>
-                <Text style={styles.auditItemOrigin}>
-                  IP: {log.ipAddress || "N/A"} | Target: {log.targetResource || "N/A"}
-                </Text>
-                <Text style={styles.auditItemAccount}>
-                  Device: {log.userAgent || "Unknown device"}
-                </Text>
-              </View>
-            ))}
           </View>
-        ) : (
-          <Text style={styles.emptyAuditText}>
-            {personalLogsLoading ? "Loading account activity..." : "No server activity records found for this account."}
-          </Text>
-        )}
-      </View>
 
-      {/* Security Audit & Login Logs (Immutable Local Trail) */}
-      <View style={styles.securitySectionCard}>
-        <View style={styles.auditHeaderRow}>
-          <Text style={styles.securitySectionTitle}>SECURITY AUDIT & LOGIN LOGS</Text>
-          <Text style={styles.immutableBadgeText}>IMMUTABLE</Text>
-        </View>
-        <Text style={styles.securitySectionSubtitle}>
-          Encrypted local audit timeline of login approvals, device bindings, and security state changes. Tap ACTIVITY on any account card for full server logs.
-        </Text>
-
-        {auditLogs.length > 0 ? (
-          <View style={styles.auditList}>
-            {auditLogs.slice(0, 20).map((log) => {
-              const dateStr = new Date(log.timestamp).toLocaleTimeString("en-US", {
-                hour: "2-digit",
-                minute: "2-digit",
-                second: "2-digit",
-                hour12: true,
-              });
-              const isApproval = log.eventType === "LOGIN_APPROVED";
-              const isDenial = log.eventType === "LOGIN_DENIED";
-              const isPair = log.eventType === "ACCOUNT_PAIRED";
-
-              return (
-                <View key={log.id} style={styles.auditItem}>
-                  <View style={styles.auditTopRow}>
-                    <View
-                      style={[
-                        styles.auditTypeBadge,
-                        isApproval && styles.auditTypeBadgeSuccess,
-                        isDenial && styles.auditTypeBadgeDanger,
-                        isPair && styles.auditTypeBadgeInfo,
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.auditTypeBadgeText,
-                          isApproval && styles.auditTypeBadgeTextSuccess,
-                          isDenial && styles.auditTypeBadgeTextDanger,
-                          isPair && styles.auditTypeBadgeTextInfo,
-                        ]}
-                      >
-                        {log.eventType.replace(/_/g, " ")}
-                      </Text>
-                    </View>
-                    <Text style={styles.auditTimeText}>{dateStr}</Text>
-                  </View>
-                  <Text style={styles.auditItemTitle}>{log.title}</Text>
-                  <Text style={styles.auditItemDetails}>{log.details}</Text>
-                  {log.origin ? (
-                    <Text style={styles.auditItemOrigin}>ORIGIN: {log.origin}</Text>
-                  ) : null}
-                  {log.account ? (
-                    <Text style={styles.auditItemAccount}>IDENTITY: {log.account}</Text>
-                  ) : null}
-                </View>
-              );
-            })}
+          <View style={styles.securityDetailRow}>
+            <Text style={styles.securityDetailLabel}>Biometric Sensor</Text>
+            <Text style={[styles.securityDetailValue, { color: hasBiometricHardware ? "#10b981" : "#94a3b8" }]}>
+              {hasBiometricHardware ? `${biometricTypeLabel} DETECTED` : "NOT AVAILABLE"}
+            </Text>
           </View>
-        ) : (
-          <View style={styles.emptyAuditBox}>
-            <Text style={styles.emptyAuditText}>No audit activity recorded yet.</Text>
+
+          <View style={styles.securityDetailRow}>
+            <Text style={styles.securityDetailLabel}>Biometric Enrollment</Text>
+            <Text style={[styles.securityDetailValue, { color: biometricEnrolled ? "#10b981" : "#f59e0b" }]}>
+              {biometricEnrolled ? "ENROLLED ON OS" : "NOT ENROLLED"}
+            </Text>
           </View>
+
+          <View style={styles.securityDetailRow}>
+            <Text style={styles.securityDetailLabel}>Push notifications</Text>
+            <Text style={[styles.securityDetailValue, { color: pushToken ? "#54f4fc" : "#94a3b8" }]}>
+              {pushToken ? "ON" : "OFF"}
+            </Text>
+          </View>
+
+          <View style={styles.securityDetailRow}>
+            <Text style={styles.securityDetailLabel}>PIN</Text>
+            <Text style={[styles.securityDetailValue, { color: masterPin ? "#10b981" : "#f59e0b" }]}>
+              {masterPin ? "SET" : "NOT SET"}
+            </Text>
+          </View>
+
+          <View style={styles.securityDetailRow}>
+            <Text style={styles.securityDetailLabel}>Device ID</Text>
+            <Text style={[styles.securityDetailValue, { color: "#54f4fc" }]} numberOfLines={1}>
+              {deviceLabel} ({deviceUuid ? deviceUuid.slice(0, 12) : "INIT"})
+            </Text>
+          </View>
+          </>
         )}
       </View>
 
       <View style={styles.securitySectionCard}>
-        <Text style={styles.securitySectionTitle}>ENTERPRISE RESOURCES</Text>
-        <TouchableOpacity
-          style={styles.resourceButton}
-          onPress={() => openPortalUrl(PORTAL_URL)}
-        >
-          <Text style={styles.resourceButtonText}>VISIT SENTINEL WEB PORTAL</Text>
+        <TouchableOpacity style={styles.resourceButton} onPress={() => openPortalUrl(PORTAL_URL)}>
+          <Text style={styles.resourceButtonText}>OPEN WEB PORTAL</Text>
         </TouchableOpacity>
       </View>
     </ScrollView>
@@ -1854,10 +2103,37 @@ export default function AuthenticatorScreen() {
                 <View style={styles.setupDot} />
                 <Text style={styles.setupBadgeText}>MANDATORY SECURITY ENROLLMENT</Text>
               </View>
-              <Text style={styles.lockTitle}>Set Master Security PIN</Text>
+              <Text style={styles.lockTitle}>Set a PIN</Text>
               <Text style={styles.lockSubtitle}>
-                Native biometrics not available. Configure a 4 to 8 digit Master PIN to protect your TOTP credentials and authorization challenges.
+                Pick a 4 to 8 digit PIN. You will use it to unlock the app.
               </Text>
+              {activeSessionUser && (
+                <View
+                  style={{
+                    width: "100%",
+                    borderWidth: 1,
+                    borderColor: themeColors.borderSubtle,
+                    backgroundColor: themeColors.bgElevated,
+                    borderRadius: 8,
+                    paddingVertical: 10,
+                    paddingHorizontal: 12,
+                    marginBottom: 16,
+                    alignItems: "center",
+                  }}
+                >
+                  <Text style={{ color: themeColors.textMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.8 }}>
+                    SIGNED IN AS
+                  </Text>
+                  <Text style={{ color: themeColors.textPrimary, fontSize: 14, fontWeight: "700", marginTop: 2 }} numberOfLines={1}>
+                    {activeSessionUser.fullName || activeSessionUser.email}
+                  </Text>
+                  {activeSessionUser.fullName ? (
+                    <Text style={{ color: themeColors.textMuted, fontSize: 12, marginTop: 1 }} numberOfLines={1}>
+                      {activeSessionUser.email}
+                    </Text>
+                  ) : null}
+                </View>
+              )}
 
               {pinErrorMessage && (
                 <View style={styles.pinErrorBanner}>
@@ -1865,33 +2141,61 @@ export default function AuthenticatorScreen() {
                 </View>
               )}
 
-              <TextInput
-                style={styles.pinInputField}
-                placeholder="Create Security PIN (4-8 digits)"
-                placeholderTextColor="#64748b"
-                value={setupPin}
-                onChangeText={(t) => {
-                  setSetupPin(t.replace(/\D/g, "").slice(0, 8));
-                  setPinErrorMessage(null);
-                }}
-                keyboardType="number-pad"
-                secureTextEntry={true}
-                maxLength={8}
-              />
+              <View style={{ width: "100%", position: "relative", marginBottom: 10 }}>
+                <TextInput
+                  style={[styles.pinInputField, { marginBottom: 0, paddingRight: 58 }]}
+                  placeholder="Create Security PIN (4-8 digits)"
+                  placeholderTextColor="#64748b"
+                  value={setupPin}
+                  onChangeText={(t) => {
+                    setSetupPin(t.replace(/\D/g, "").slice(0, 8));
+                    setPinErrorMessage(null);
+                  }}
+                  keyboardType="number-pad"
+                  secureTextEntry={!showSetupPin}
+                  autoComplete="off"
+                  autoCorrect={false}
+                  textContentType="none"
+                  maxLength={8}
+                />
+                <TouchableOpacity
+                  onPress={() => setShowSetupPin((prev) => !prev)}
+                  style={{ position: "absolute", right: 12, top: 0, bottom: 0, justifyContent: "center" }}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <Text style={{ color: themeColors.accent, fontSize: 11, fontWeight: "700" }}>
+                    {showSetupPin ? "HIDE" : "SHOW"}
+                  </Text>
+                </TouchableOpacity>
+              </View>
 
-              <TextInput
-                style={styles.pinInputField}
-                placeholder="Confirm Security PIN"
-                placeholderTextColor="#64748b"
-                value={setupPinConfirm}
-                onChangeText={(t) => {
-                  setSetupPinConfirm(t.replace(/\D/g, "").slice(0, 8));
-                  setPinErrorMessage(null);
-                }}
-                keyboardType="number-pad"
-                secureTextEntry={true}
-                maxLength={8}
-              />
+              <View style={{ width: "100%", position: "relative", marginBottom: 10 }}>
+                <TextInput
+                  style={[styles.pinInputField, { marginBottom: 0, paddingRight: 58 }]}
+                  placeholder="Confirm Security PIN"
+                  placeholderTextColor="#64748b"
+                  value={setupPinConfirm}
+                  onChangeText={(t) => {
+                    setSetupPinConfirm(t.replace(/\D/g, "").slice(0, 8));
+                    setPinErrorMessage(null);
+                  }}
+                  keyboardType="number-pad"
+                  secureTextEntry={!showSetupPinConfirm}
+                  autoComplete="off"
+                  autoCorrect={false}
+                  textContentType="none"
+                  maxLength={8}
+                />
+                <TouchableOpacity
+                  onPress={() => setShowSetupPinConfirm((prev) => !prev)}
+                  style={{ position: "absolute", right: 12, top: 0, bottom: 0, justifyContent: "center" }}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <Text style={{ color: themeColors.accent, fontSize: 11, fontWeight: "700" }}>
+                    {showSetupPinConfirm ? "HIDE" : "SHOW"}
+                  </Text>
+                </TouchableOpacity>
+              </View>
 
               <TouchableOpacity style={styles.primaryUnlockButton} onPress={handleSaveMasterPin}>
                 <Text style={styles.primaryUnlockButtonText}>SAVE PIN & UNLOCK APP</Text>
@@ -1903,6 +2207,10 @@ export default function AuthenticatorScreen() {
               >
                 <Text style={styles.portalHelperButtonText}>OPEN SENTINEL WEB PORTAL</Text>
               </TouchableOpacity>
+
+              <Text style={{ color: themeColors.textMuted, fontSize: 11, marginTop: 14, fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace" }}>
+                v{APP_VERSION}
+              </Text>
             </View>
           </SafeAreaView>
         </View>
@@ -1923,9 +2231,34 @@ export default function AuthenticatorScreen() {
               <Text style={styles.lockBadgeText}>SECURE DEVICE LOCK</Text>
             </View>
             <Text style={styles.lockTitle}>Sentinel Authenticator</Text>
-            <Text style={styles.lockSubtitle}>
-              Authentication required to access enterprise TOTP passcodes and verification tools.
-            </Text>
+            <Text style={styles.lockSubtitle}>Unlock to see your codes.</Text>
+            {activeSessionUser && (
+              <View
+                style={{
+                  width: "100%",
+                  borderWidth: 1,
+                  borderColor: themeColors.borderSubtle,
+                  backgroundColor: themeColors.bgElevated,
+                  borderRadius: 8,
+                  paddingVertical: 10,
+                  paddingHorizontal: 12,
+                  marginBottom: 16,
+                  alignItems: "center",
+                }}
+              >
+                <Text style={{ color: themeColors.textMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.8 }}>
+                  SIGNED IN AS
+                </Text>
+                <Text style={{ color: themeColors.textPrimary, fontSize: 14, fontWeight: "700", marginTop: 2 }} numberOfLines={1}>
+                  {activeSessionUser.fullName || activeSessionUser.email}
+                </Text>
+                {activeSessionUser.fullName ? (
+                  <Text style={{ color: themeColors.textMuted, fontSize: 12, marginTop: 1 }} numberOfLines={1}>
+                    {activeSessionUser.email}
+                  </Text>
+                ) : null}
+              </View>
+            )}
 
             {pendingChallenge && (
               <View style={styles.lockChallengeNotice}>
@@ -1949,20 +2282,34 @@ export default function AuthenticatorScreen() {
 
             {masterPin && (
               <View style={styles.pinUnlockGroup}>
-                <TextInput
-                  style={styles.pinInputField}
-                  placeholder="Enter Master Security PIN"
-                  placeholderTextColor="#64748b"
-                  value={enteredPin}
-                  onChangeText={(t) => {
-                    setEnteredPin(t.replace(/\D/g, "").slice(0, 8));
-                    setPinErrorMessage(null);
-                  }}
-                  keyboardType="number-pad"
-                  secureTextEntry={true}
-                  maxLength={8}
-                  onSubmitEditing={handleUnlockWithPin}
-                />
+                <View style={{ width: "100%", position: "relative", marginBottom: 10 }}>
+                  <TextInput
+                    style={[styles.pinInputField, { marginBottom: 0, paddingRight: 58 }]}
+                    placeholder="Enter Master Security PIN"
+                    placeholderTextColor="#64748b"
+                    value={enteredPin}
+                    onChangeText={(t) => {
+                      setEnteredPin(t.replace(/\D/g, "").slice(0, 8));
+                      setPinErrorMessage(null);
+                    }}
+                    keyboardType="number-pad"
+                    secureTextEntry={!showEnteredPin}
+                    autoComplete="off"
+                    autoCorrect={false}
+                    textContentType="none"
+                    maxLength={8}
+                    onSubmitEditing={handleUnlockWithPin}
+                  />
+                  <TouchableOpacity
+                    onPress={() => setShowEnteredPin((prev) => !prev)}
+                    style={{ position: "absolute", right: 12, top: 0, bottom: 0, justifyContent: "center" }}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  >
+                    <Text style={{ color: themeColors.accent, fontSize: 11, fontWeight: "700" }}>
+                      {showEnteredPin ? "HIDE" : "SHOW"}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
 
                 {pinErrorMessage && (
                   <View style={styles.pinErrorBanner}>
@@ -1998,6 +2345,10 @@ export default function AuthenticatorScreen() {
             >
               <Text style={styles.portalHelperButtonText}>OPEN SENTINEL WEB PORTAL</Text>
             </TouchableOpacity>
+
+            <Text style={{ color: themeColors.textMuted, fontSize: 11, marginTop: 14, fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace" }}>
+              v{APP_VERSION}
+            </Text>
           </View>
         </SafeAreaView>
       </View>
@@ -2023,24 +2374,6 @@ export default function AuthenticatorScreen() {
             <Text style={styles.headerTitle}>Authenticator</Text>
           </View>
 
-          <TouchableOpacity
-            style={[styles.quickLockIconBtn, { marginRight: 6 }]}
-            onPress={handleToggleTheme}
-          >
-            <Text style={styles.quickLockIconText}>
-              {themeMode === "dark" ? "LIGHT" : "DARK"}
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.quickLockIconBtn, { marginRight: 6 }]}
-            onPress={() => setShowAccountSwitcherModal(true)}
-          >
-            <Text style={styles.quickLockIconText}>
-              {activeSessionUser ? activeSessionUser.email.split("@")[0].toUpperCase().slice(0, 10) : "SIGN IN"}
-            </Text>
-          </TouchableOpacity>
-
           {((requireBiometrics && hasBiometricHardware) || Boolean(masterPin)) && (
             <TouchableOpacity style={styles.quickLockIconBtn} onPress={handleLockApp}>
               <Text style={styles.quickLockIconText}>LOCK</Text>
@@ -2049,12 +2382,12 @@ export default function AuthenticatorScreen() {
         </View>
       </View>
 
-      {/* Platform Adaptive Canvas: Direct Tab switching on Web, Swipable Pager on Native Mobile */}
+      {/* Web: direct tab switch. Native: swipeable pager */}
       {Platform.OS === "web" ? (
         <View style={styles.webTabContainer}>
-          {activeTab === "CODES" && renderPasscodesTab()}
-          {activeTab === "PAIR" && renderPairKeyTab()}
-          {activeTab === "SECURITY" && renderSystemTab()}
+          {activeTab === "DEVICES" && renderDevicesTab()}
+          {activeTab === "KEYS" && renderSecretKeyTab()}
+          {activeTab === "PROFILE" && renderProfileTab()}
         </View>
       ) : (
         <ScrollView
@@ -2063,100 +2396,54 @@ export default function AuthenticatorScreen() {
           pagingEnabled
           showsHorizontalScrollIndicator={false}
           onMomentumScrollEnd={handleScrollEnd}
+          onLayout={() =>
+            pagerRef.current?.scrollTo({ x: TAB_ORDER.indexOf(activeTab) * pageWidth, animated: false })
+          }
           style={styles.pagerContainer}
         >
           <View style={[styles.pageItem, { width: pageWidth }]}>
-            {renderPasscodesTab()}
+            {renderDevicesTab()}
           </View>
           <View style={[styles.pageItem, { width: pageWidth }]}>
-            {renderPairKeyTab()}
+            {renderSecretKeyTab()}
           </View>
           <View style={[styles.pageItem, { width: pageWidth }]}>
-            {renderSystemTab()}
+            {renderProfileTab()}
           </View>
         </ScrollView>
       )}
 
-      {/* Industry Standard Bottom Floating Dock */}
+      {/* Bottom nav */}
       <View style={styles.bottomDockContainer}>
         <View style={styles.bottomDock}>
           <TouchableOpacity
-            style={[styles.dockTab, activeTab === "CODES" && styles.dockTabActive]}
-            onPress={() => handleSelectTab("CODES")}
+            style={[styles.dockTab, activeTab === "DEVICES" && styles.dockTabActive]}
+            onPress={() => handleSelectTab("DEVICES")}
           >
-            <Text style={[styles.dockTabText, activeTab === "CODES" && styles.dockTabTextActive]}>
-              PASSCODES
+            <Text style={[styles.dockTabText, activeTab === "DEVICES" && styles.dockTabTextActive]}>
+              DEVICES
             </Text>
           </TouchableOpacity>
 
           <TouchableOpacity
-            style={[styles.dockTab, activeTab === "PAIR" && styles.dockTabActive]}
-            onPress={() => handleSelectTab("PAIR")}
+            style={[styles.dockTab, activeTab === "KEYS" && styles.dockTabActive]}
+            onPress={() => handleSelectTab("KEYS")}
           >
-            <Text style={[styles.dockTabText, activeTab === "PAIR" && styles.dockTabTextActive]}>
-              + PAIR KEY
+            <Text style={[styles.dockTabText, activeTab === "KEYS" && styles.dockTabTextActive]}>
+              SECRET KEY
             </Text>
           </TouchableOpacity>
 
           <TouchableOpacity
-            style={[styles.dockTab, activeTab === "SECURITY" && styles.dockTabActive]}
-            onPress={() => handleSelectTab("SECURITY")}
+            style={[styles.dockTab, activeTab === "PROFILE" && styles.dockTabActive]}
+            onPress={() => handleSelectTab("PROFILE")}
           >
-            <Text style={[styles.dockTabText, activeTab === "SECURITY" && styles.dockTabTextActive]}>
-              SYSTEM
+            <Text style={[styles.dockTabText, activeTab === "PROFILE" && styles.dockTabTextActive]}>
+              PROFILE
             </Text>
           </TouchableOpacity>
         </View>
       </View>
-
-      {/* Full-Screen QR Code Scanner Modal (Mounted only when active) */}
-      {showScanner && (
-        <Modal
-          visible={true}
-          animationType="slide"
-          onRequestClose={() => setShowScanner(false)}
-        >
-          <SafeAreaView style={styles.scannerContainer}>
-            <View style={styles.scannerNavbar}>
-              <View>
-                <Text style={styles.scannerNavTitle}>Scan Enrollment QR Code</Text>
-                <Text style={styles.scannerNavSubtitle}>Point camera at the Sentinel QR code</Text>
-              </View>
-              <TouchableOpacity
-                onPress={() => setShowScanner(false)}
-                style={styles.scannerCloseButton}
-              >
-                <Text style={styles.scannerCloseButtonText}>CLOSE</Text>
-              </TouchableOpacity>
-            </View>
-
-            {permission?.granted ? (
-              <View style={styles.cameraWrapper}>
-                <CameraView
-                  style={styles.cameraView}
-                  barcodeScannerSettings={{
-                    barcodeTypes: ["qr"],
-                  }}
-                  onBarcodeScanned={handleBarcodeScanned}
-                />
-                <View style={styles.viewfinderOverlay}>
-                  <View style={styles.viewfinderBox}>
-                    <View style={[styles.cornerBracket, styles.topLeftBracket]} />
-                    <View style={[styles.cornerBracket, styles.topRightBracket]} />
-                    <View style={[styles.cornerBracket, styles.bottomLeftBracket]} />
-                    <View style={[styles.cornerBracket, styles.bottomRightBracket]} />
-                  </View>
-                  <Text style={styles.viewfinderHint}>Align QR code within the frame</Text>
-                </View>
-              </View>
-            ) : (
-              <View style={styles.cameraFallback}>
-                <Text style={styles.cameraFallbackText}>Initializing camera...</Text>
-              </View>
-            )}
-          </SafeAreaView>
-        </Modal>
-      )}
 
       {/* In-App Push Authorization Modal (Gate-aware: waits for vault unlock; Back minimizes instead of denying) */}
       {isVaultUnlocked && pendingChallenge !== null && !isChallengeMinimized && (
@@ -2170,7 +2457,7 @@ export default function AuthenticatorScreen() {
             <View style={styles.pushModalCard}>
               <View style={styles.pushHeaderRow}>
                 <View style={styles.pushStatusDot} />
-                <Text style={styles.pushModalTitle}>INCOMING SIGN-IN REQUEST</Text>
+                <Text style={styles.pushModalTitle}>{mobileConfig.pushPromptTitle}</Text>
               </View>
 
               <View style={styles.pushDetailsBox}>
@@ -2210,31 +2497,65 @@ export default function AuthenticatorScreen() {
                 )}
               </View>
 
-              <Text style={styles.pushPromptText}>
-                Approve this sign-in request? (Biometrics required to confirm YES)
-              </Text>
-
-              <View style={styles.numberOptionsRow}>
-                <TouchableOpacity
-                  disabled={respondingChallenge}
-                  style={[styles.numberOptionButton, { flex: 1, backgroundColor: "rgba(16, 185, 129, 0.16)", borderColor: "#10b981" }]}
-                  onPress={() => handleRespondChallenge("APPROVE", "YES")}
-                >
-                  <Text style={[styles.numberOptionText, { fontSize: 15, color: "#34d399" }]}>
-                    {respondingChallenge ? "..." : "YES, APPROVE"}
+              {(pendingChallenge.approvalMode || mobileConfig.pushApprovalMode) === "NUMBER_MATCH" && pendingChallenge.matchCode ? (
+                <>
+                  <Text style={styles.pushPromptText}>
+                    Select the number displayed on your browser screen to approve access (biometrics required):
                   </Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  disabled={respondingChallenge}
-                  style={[styles.numberOptionButton, { flex: 1, backgroundColor: "rgba(244, 63, 94, 0.16)", borderColor: "#f43f5e" }]}
-                  onPress={() => handleRespondChallenge("DENY")}
-                >
-                  <Text style={[styles.numberOptionText, { fontSize: 15, color: "#fb7185" }]}>
-                    {respondingChallenge ? "..." : "NO, DENY"}
+                  <View style={styles.numberOptionsRow}>
+                    {buildNumberMatchOptions(pendingChallenge.matchCode).map((opt) => (
+                      <TouchableOpacity
+                        key={opt}
+                        disabled={respondingChallenge}
+                        style={styles.numberOptionButton}
+                        onPress={() => handleRespondChallenge("APPROVE", opt)}
+                      >
+                        <Text style={styles.numberOptionText}>{respondingChallenge ? "..." : opt}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  <TouchableOpacity
+                    disabled={respondingChallenge}
+                    style={[
+                      styles.numberOptionButton,
+                      { width: "100%", marginTop: 10, backgroundColor: "rgba(244, 63, 94, 0.16)", borderColor: "#f43f5e" },
+                    ]}
+                    onPress={() => handleRespondChallenge("DENY")}
+                  >
+                    <Text style={[styles.numberOptionText, { fontSize: 15, color: "#fb7185" }]}>
+                      {respondingChallenge ? "..." : mobileConfig.pushDenyLabel}
+                    </Text>
+                  </TouchableOpacity>
+                </>
+              ) : (
+                <>
+                  <Text style={styles.pushPromptText}>
+                    {mobileConfig.pushPromptSubtitle}
                   </Text>
-                </TouchableOpacity>
-              </View>
+
+                  <View style={styles.numberOptionsRow}>
+                    <TouchableOpacity
+                      disabled={respondingChallenge}
+                      style={[styles.numberOptionButton, { flex: 1, backgroundColor: "rgba(16, 185, 129, 0.16)", borderColor: "#10b981" }]}
+                      onPress={() => handleRespondChallenge("APPROVE", "YES")}
+                    >
+                      <Text style={[styles.numberOptionText, { fontSize: 15, color: "#34d399" }]}>
+                        {respondingChallenge ? "..." : mobileConfig.pushApproveLabel}
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      disabled={respondingChallenge}
+                      style={[styles.numberOptionButton, { flex: 1, backgroundColor: "rgba(244, 63, 94, 0.16)", borderColor: "#f43f5e" }]}
+                      onPress={() => handleRespondChallenge("DENY")}
+                    >
+                      <Text style={[styles.numberOptionText, { fontSize: 15, color: "#fb7185" }]}>
+                        {respondingChallenge ? "..." : mobileConfig.pushDenyLabel}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
             </View>
           </View>
         </Modal>
@@ -2324,27 +2645,90 @@ export default function AuthenticatorScreen() {
               ) : serverActivityLogs.length === 0 ? (
                 <Text style={styles.emptyAuditText}>No server activity recorded for this account.</Text>
               ) : (
-                <ScrollView style={styles.activityScrollList} showsVerticalScrollIndicator={false}>
-                  {serverActivityLogs.map((item) => (
-                    <View key={item.id} style={styles.auditItem}>
-                      <View style={styles.auditTopRow}>
-                        <View style={styles.auditTypeBadge}>
-                          <Text style={styles.auditTypeBadgeText}>
-                            {item.actionType.replace(/_/g, " ")}
-                          </Text>
+                <>
+                  <View style={styles.activitySearchRow}>
+                    <TextInput
+                      style={styles.activitySearchInput}
+                      placeholder="Filter account activity..."
+                      placeholderTextColor={themeColors.textMuted}
+                      value={modalActivityQuery}
+                      onChangeText={(text) => {
+                        setModalActivityQuery(text);
+                        setModalActivityPage(1);
+                      }}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                    />
+                    {modalActivityQuery.length > 0 && (
+                      <TouchableOpacity
+                        style={styles.activityClearBtn}
+                        onPress={() => {
+                          setModalActivityQuery("");
+                          setModalActivityPage(1);
+                        }}
+                      >
+                        <Text style={styles.activityClearBtnText}>CLEAR</Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+
+                  {modalPagination.pageItems.length === 0 ? (
+                    <Text style={styles.emptyAuditText}>No matching activity found.</Text>
+                  ) : (
+                    <ScrollView style={styles.activityScrollList} showsVerticalScrollIndicator={false}>
+                      {modalPagination.pageItems.map((item) => (
+                        <View key={item.id} style={styles.auditItem}>
+                          <View style={styles.auditTopRow}>
+                            <View style={styles.auditTypeBadge}>
+                              <Text style={styles.auditTypeBadgeText}>
+                                {item.actionType.replace(/_/g, " ")}
+                              </Text>
+                            </View>
+                            <Text style={styles.auditTimeText}>{item.createdAt}</Text>
+                          </View>
+                          <Text style={styles.auditItemDetails}>{item.details}</Text>
+                          {item.targetResource ? (
+                            <Text style={styles.auditItemOrigin}>TARGET: {item.targetResource}</Text>
+                          ) : null}
+                          {item.ipAddress ? (
+                            <Text style={styles.auditItemAccount}>IP: {item.ipAddress}</Text>
+                          ) : null}
                         </View>
-                        <Text style={styles.auditTimeText}>{item.createdAt}</Text>
-                      </View>
-                      <Text style={styles.auditItemDetails}>{item.details}</Text>
-                      {item.targetResource ? (
-                        <Text style={styles.auditItemOrigin}>TARGET: {item.targetResource}</Text>
-                      ) : null}
-                      {item.ipAddress ? (
-                        <Text style={styles.auditItemAccount}>IP: {item.ipAddress}</Text>
-                      ) : null}
+                      ))}
+                    </ScrollView>
+                  )}
+
+                  {modalPagination.totalItems > ACTIVITY_PAGE_SIZE && (
+                    <View style={styles.paginationRow}>
+                      <TouchableOpacity
+                        style={[
+                          styles.paginationBtn,
+                          modalPagination.safePage <= 1 && styles.paginationBtnDisabled,
+                        ]}
+                        disabled={modalPagination.safePage <= 1}
+                        onPress={() => setModalActivityPage((p) => Math.max(1, p - 1))}
+                      >
+                        <Text style={styles.paginationBtnText}>PREV</Text>
+                      </TouchableOpacity>
+                      <Text style={styles.paginationInfoText}>
+                        Page {modalPagination.safePage} of {modalPagination.totalPages} ({modalPagination.totalItems})
+                      </Text>
+                      <TouchableOpacity
+                        style={[
+                          styles.paginationBtn,
+                          modalPagination.safePage >= modalPagination.totalPages &&
+                            styles.paginationBtnDisabled,
+                        ]}
+                        disabled={modalPagination.safePage >= modalPagination.totalPages}
+                        onPress={() =>
+                          setModalActivityPage((p) => Math.min(modalPagination.totalPages, p + 1))
+                        }
+                      >
+                        <Text style={styles.paginationBtnText}>NEXT</Text>
+                      </TouchableOpacity>
                     </View>
-                  ))}
-                </ScrollView>
+                  )}
+                </>
               )}
             </View>
           </View>
@@ -2462,11 +2846,17 @@ export default function AuthenticatorScreen() {
                   <View style={styles.pushHeaderRow}>
                     <View style={styles.pushStatusDot} />
                     <Text style={styles.pushModalTitle}>
-                      {activeSessionUser ? "ADD SENTINEL ACCOUNT" : "SIGN IN TO SENTINEL"}
+                      {loginOtpStep
+                        ? "EMAIL OTP VERIFICATION"
+                        : activeSessionUser
+                        ? "ADD SENTINEL ACCOUNT"
+                        : "SIGN IN TO SENTINEL"}
                     </Text>
                   </View>
                   <Text style={styles.pushPromptText}>
-                    Sign in with your Sentinel Web account. New users must register on the Web Portal first.
+                    {loginOtpStep
+                      ? loginOtpInfo || `Enter the 6-digit verification code sent to ${loginEmail.trim().toLowerCase()}.`
+                      : "Sign in with your Sentinel Web account. New users must register on the Web Portal first."}
                   </Text>
 
                   {loginError && (
@@ -2475,63 +2865,122 @@ export default function AuthenticatorScreen() {
                     </View>
                   )}
 
-                  <TextInput
-                    style={[styles.pinInputField, { marginBottom: 10, textAlign: "left", letterSpacing: 0 }]}
-                    placeholder="Email address"
-                    placeholderTextColor={themeColors.textMuted}
-                    autoCapitalize="none"
-                    keyboardType="email-address"
-                    value={loginEmail}
-                    onChangeText={setLoginEmail}
-                  />
+                  {loginOtpStep ? (
+                    <>
+                      <TextInput
+                        style={[styles.pinInputField, { marginBottom: 12, textAlign: "center", letterSpacing: 6 }]}
+                        placeholder="000000"
+                        placeholderTextColor={themeColors.textMuted}
+                        keyboardType="number-pad"
+                        maxLength={6}
+                        value={loginOtpCode}
+                        onChangeText={setLoginOtpCode}
+                      />
 
-                  <TextInput
-                    style={[styles.pinInputField, { marginBottom: 12, textAlign: "left", letterSpacing: 0 }]}
-                    placeholder="Password"
-                    placeholderTextColor={themeColors.textMuted}
-                    secureTextEntry={true}
-                    value={loginPassword}
-                    onChangeText={setLoginPassword}
-                  />
+                      <TouchableOpacity
+                        disabled={loginLoading}
+                        style={[styles.primaryUnlockButton, { marginBottom: 8 }]}
+                        onPress={handleVerifyMobileOtp}
+                      >
+                        <Text style={styles.primaryUnlockButtonText}>
+                          {loginLoading ? "VERIFYING..." : "VERIFY & SIGN IN"}
+                        </Text>
+                      </TouchableOpacity>
 
-                  {/* Preset 5-Challenge Image-Selection Captcha */}
-                  <ImageCaptcha
-                    verified={mobileCaptchaVerified}
-                    onVerifyChange={(next) => {
-                      setMobileCaptchaVerified(next);
-                      if (next) setLoginError(null);
-                    }}
-                    challengeIndex={captchaIndex}
-                    onCycleChallenge={() =>
-                      setCaptchaIndex((prev) => (prev + 1) % IMAGE_CAPTCHA_POOL_LENGTH)
-                    }
-                    themeColors={themeColors}
-                  />
+                      <TouchableOpacity
+                        disabled={loginOtpResending}
+                        style={[styles.portalHelperButton, { marginBottom: 8 }]}
+                        onPress={handleResendMobileOtp}
+                      >
+                        <Text style={styles.portalHelperButtonText}>
+                          {loginOtpResending ? "SENDING CODE..." : "RESEND CODE"}
+                        </Text>
+                      </TouchableOpacity>
 
-                  <TouchableOpacity
-                    disabled={loginLoading}
-                    style={[styles.primaryUnlockButton, { marginBottom: 8 }]}
-                    onPress={handleMobileSignIn}
-                  >
-                    <Text style={styles.primaryUnlockButtonText}>
-                      {loginLoading ? "SIGNING IN..." : "SIGN IN"}
-                    </Text>
-                  </TouchableOpacity>
+                      <TouchableOpacity
+                        style={styles.portalHelperButton}
+                        onPress={() => {
+                          setLoginOtpStep(false);
+                          setLoginOtpCode("");
+                          setLoginOtpInfo(null);
+                          setLoginError(null);
+                        }}
+                      >
+                        <Text style={styles.portalHelperButtonText}>BACK TO SIGN IN</Text>
+                      </TouchableOpacity>
+                    </>
+                  ) : (
+                    <>
+                      <TextInput
+                        style={[styles.pinInputField, { marginBottom: 10, textAlign: "left", letterSpacing: 0 }]}
+                        placeholder="Email address"
+                        placeholderTextColor={themeColors.textMuted}
+                        autoCapitalize="none"
+                        keyboardType="email-address"
+                        value={loginEmail}
+                        onChangeText={setLoginEmail}
+                      />
 
-                  <TouchableOpacity
-                    style={[styles.portalHelperButton, { marginBottom: 8 }]}
-                    onPress={() => Linking.openURL(`${WEB_PORTAL_URL}/register`)}
-                  >
-                    <Text style={styles.portalHelperButtonText}>REGISTER ON WEB PORTAL</Text>
-                  </TouchableOpacity>
+                      <View style={{ width: "100%", position: "relative", marginBottom: 12 }}>
+                        <TextInput
+                          style={[styles.pinInputField, { marginBottom: 0, paddingRight: 58, textAlign: "left", letterSpacing: 0 }]}
+                          placeholder="Password"
+                          placeholderTextColor={themeColors.textMuted}
+                          secureTextEntry={!showLoginPassword}
+                          value={loginPassword}
+                          onChangeText={setLoginPassword}
+                        />
+                        <TouchableOpacity
+                          onPress={() => setShowLoginPassword((prev) => !prev)}
+                          style={{ position: "absolute", right: 12, top: 0, bottom: 0, justifyContent: "center" }}
+                          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                        >
+                          <Text style={{ color: themeColors.accent, fontSize: 11, fontWeight: "700" }}>
+                            {showLoginPassword ? "HIDE" : "SHOW"}
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
 
-                  {activeSessionUser && (
-                    <TouchableOpacity
-                      style={styles.portalHelperButton}
-                      onPress={() => setShowAccountLoginModal(false)}
-                    >
-                      <Text style={styles.portalHelperButtonText}>CANCEL</Text>
-                    </TouchableOpacity>
+                      {/* Preset 5-Challenge Image-Selection Captcha */}
+                      <ImageCaptcha
+                        verified={mobileCaptchaVerified}
+                        onVerifyChange={(next) => {
+                          setMobileCaptchaVerified(next);
+                          if (next) setLoginError(null);
+                        }}
+                        challengeIndex={captchaIndex}
+                        onCycleChallenge={() =>
+                          setCaptchaIndex((prev) => (prev + 1) % IMAGE_CAPTCHA_POOL_LENGTH)
+                        }
+                        themeColors={themeColors}
+                      />
+
+                      <TouchableOpacity
+                        disabled={loginLoading}
+                        style={[styles.primaryUnlockButton, { marginBottom: 8 }]}
+                        onPress={handleMobileSignIn}
+                      >
+                        <Text style={styles.primaryUnlockButtonText}>
+                          {loginLoading ? "SIGNING IN..." : "SIGN IN"}
+                        </Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={[styles.portalHelperButton, { marginBottom: 8 }]}
+                        onPress={() => Linking.openURL(`${WEB_PORTAL_URL}/register`)}
+                      >
+                        <Text style={styles.portalHelperButtonText}>REGISTER ON WEB PORTAL</Text>
+                      </TouchableOpacity>
+
+                      {activeSessionUser && (
+                        <TouchableOpacity
+                          style={styles.portalHelperButton}
+                          onPress={() => setShowAccountLoginModal(false)}
+                        >
+                          <Text style={styles.portalHelperButtonText}>CANCEL</Text>
+                        </TouchableOpacity>
+                      )}
+                    </>
                   )}
                 </View>
               </ScrollView>
@@ -2539,6 +2988,9 @@ export default function AuthenticatorScreen() {
           </View>
         </Modal>
       )}
+      <Text style={{ color: themeColors.textMuted, fontSize: 11, textAlign: "center", paddingVertical: 6, fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace" }}>
+        v{APP_VERSION}
+      </Text>
     </SafeAreaView>
   </View>
   );
@@ -4289,6 +4741,95 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     marginBottom: 12,
   },
   activityScrollList: {
-    maxHeight: 380,
+    maxHeight: 340,
+  },
+  activitySearchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginBottom: 8,
+  },
+  activitySearchInput: {
+    flex: 1,
+    backgroundColor: colors.bgInput,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    fontSize: 12,
+    color: colors.textPrimary,
+  },
+  activityClearBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 6,
+    backgroundColor: colors.bgElevated,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  activityClearBtnText: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: colors.textSecondary,
+    letterSpacing: 0.4,
+  },
+  activityChipRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingBottom: 8,
+  },
+  activityChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+    backgroundColor: colors.bgElevated,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  activityChipActive: {
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
+  },
+  activityChipText: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: colors.textMuted,
+  },
+  activityChipTextActive: {
+    color: colors.accent,
+    fontWeight: "800",
+  },
+  paginationRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: 12,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: colors.borderSubtle,
+  },
+  paginationBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 6,
+    backgroundColor: colors.bgElevated,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  paginationBtnDisabled: {
+    opacity: 0.4,
+  },
+  paginationBtnText: {
+    fontSize: 10,
+    fontWeight: "800",
+    color: colors.textPrimary,
+    letterSpacing: 0.6,
+  },
+  paginationInfoText: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: colors.textMuted,
   },
 });

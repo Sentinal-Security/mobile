@@ -121,6 +121,56 @@ export async function unbindDevice(payload: {
   }
 }
 
+export interface BoundDevice {
+  deviceUuid: string;
+  deviceName: string;
+  platform: string;
+  hasPushToken: boolean;
+  lastSeenAt: string | null;
+  createdAt: string | null;
+}
+
+export async function fetchBoundDevices(
+  email: string
+): Promise<{ success: boolean; message?: string; data?: BoundDevice[] }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(
+      `${API_BASE_URL}/api/mfa/devices?email=${encodeURIComponent(email.trim().toLowerCase())}`,
+      { signal: controller.signal }
+    );
+    return await res.json();
+  } catch {
+    return { success: false, message: "Could not reach the server." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function syncMobilePin(payload: {
+  email: string;
+  ssoToken?: string | null;
+  deviceUuid?: string | null;
+  pin: string;
+}): Promise<{ success: boolean }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${API_BASE_URL}/api/mfa/mobile-pin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    return await res.json();
+  } catch {
+    return { success: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function fetchAccountActivity(params: {
   email: string;
   totpCode: string;
@@ -134,7 +184,7 @@ export async function fetchAccountActivity(params: {
       email: params.email,
       totpCode: params.totpCode,
       deviceUuid: params.deviceUuid,
-      limit: String(params.limit ?? 25),
+      limit: String(params.limit ?? 100),
     });
     const res = await fetch(`${API_BASE_URL}/api/mfa/account-activity?${query.toString()}`, {
       signal: controller.signal,
@@ -177,7 +227,7 @@ export async function recordMobileTelemetry(payload: {
 export async function loginMobileAccount(
   email: string,
   password: string
-): Promise<{ success: boolean; message?: string; user?: MobileSessionUser }> {
+): Promise<{ success: boolean; mfaRequired?: boolean; message?: string; user?: MobileSessionUser }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
   try {
@@ -190,6 +240,52 @@ export async function loginMobileAccount(
     const json = await res.json();
     if (!json.success) {
       return { success: false, message: json.message || "Invalid email or password." };
+    }
+    if (json.mfaRequired) {
+      return {
+        success: true,
+        mfaRequired: true,
+        message: json.message || "A 6-digit verification code has been sent to your email.",
+      };
+    }
+    return {
+      success: true,
+      message: json.message,
+      user: {
+        userId: Number(json.userId),
+        email: String(json.email || email).trim().toLowerCase(),
+        fullName: String(json.fullName || email),
+        role: json.role,
+        company: json.company,
+        mfaEnabled: Boolean(json.mfaEnabled),
+        mfaSecret: json.mfaSecret || undefined,
+        ssoToken: json.ssoToken,
+        profilePicture: json.profilePicture ?? null,
+      },
+    };
+  } catch {
+    return { success: false, message: "Cannot reach backend server. Check your internet connection." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function verifyMobileLoginOtp(
+  email: string,
+  code: string
+): Promise<{ success: boolean; message?: string; user?: MobileSessionUser }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const res = await fetch(`${API_BASE_URL}/api/auth/mobile-login/verify-otp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: email.trim().toLowerCase(), code: code.trim() }),
+      signal: controller.signal,
+    });
+    const json = await res.json();
+    if (!json.success) {
+      return { success: false, message: json.message || "Invalid or expired verification code." };
     }
     return {
       success: true,
@@ -215,7 +311,7 @@ export async function loginMobileAccount(
 
 export async function fetchPersonalAuditLogs(
   userId: number,
-  limit = 30
+  limit = 100
 ): Promise<{ success: boolean; message?: string; data?: ServerAuditLogEntry[] }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
