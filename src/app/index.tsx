@@ -38,6 +38,7 @@ import {
   bindDevice,
   unbindDevice,
   fetchBoundDevices,
+  syncMobilePin,
   type BoundDevice,
   fetchAccountActivity,
   loginMobileAccount,
@@ -206,6 +207,10 @@ export default function AuthenticatorScreen() {
   const [setupPin, setSetupPin] = useState("");
   const [setupPinConfirm, setSetupPinConfirm] = useState("");
   const [pinErrorMessage, setPinErrorMessage] = useState<string | null>(null);
+  const [showSetupPin, setShowSetupPin] = useState(false);
+  const [showSetupPinConfirm, setShowSetupPinConfirm] = useState(false);
+  const [showEnteredPin, setShowEnteredPin] = useState(false);
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
 
   // Native dialog and scanner concurrency guards
   const authInFlightRef = useRef(false);
@@ -886,6 +891,15 @@ export default function AuthenticatorScreen() {
     setSetupPin("");
     setSetupPinConfirm("");
 
+    if (activeSessionUser?.email) {
+      syncMobilePin({
+        email: activeSessionUser.email,
+        ssoToken: activeSessionUser.ssoToken,
+        deviceUuid,
+        pin: cleanPin,
+      }).catch(() => {});
+    }
+
     const newLog = await recordAuditLog({
       eventType: "PIN_CONFIGURED",
       title: "Master Security PIN Configured",
@@ -917,6 +931,14 @@ export default function AuthenticatorScreen() {
       setIsVaultUnlocked(true);
       setEnteredPin("");
       setPinErrorMessage(null);
+      if (activeSessionUser?.email) {
+        syncMobilePin({
+          email: activeSessionUser.email,
+          ssoToken: activeSessionUser.ssoToken,
+          deviceUuid,
+          pin: cleanPin,
+        }).catch(() => {});
+      }
       const newLog = await recordAuditLog({
         eventType: "VAULT_UNLOCKED",
         title: "Vault Unlocked",
@@ -1783,33 +1805,55 @@ export default function AuthenticatorScreen() {
                 </View>
               )}
 
-              <TextInput
-                style={styles.pinInputField}
-                placeholder="Create Security PIN (4-8 digits)"
-                placeholderTextColor="#64748b"
-                value={setupPin}
-                onChangeText={(t) => {
-                  setSetupPin(t.replace(/\D/g, "").slice(0, 8));
-                  setPinErrorMessage(null);
-                }}
-                keyboardType="number-pad"
-                secureTextEntry={true}
-                maxLength={8}
-              />
+              <View style={{ width: "100%", position: "relative", marginBottom: 10 }}>
+                <TextInput
+                  style={[styles.pinInputField, { marginBottom: 0, paddingRight: 58 }]}
+                  placeholder="Create Security PIN (4-8 digits)"
+                  placeholderTextColor="#64748b"
+                  value={setupPin}
+                  onChangeText={(t) => {
+                    setSetupPin(t.replace(/\D/g, "").slice(0, 8));
+                    setPinErrorMessage(null);
+                  }}
+                  keyboardType="number-pad"
+                  secureTextEntry={!showSetupPin}
+                  maxLength={8}
+                />
+                <TouchableOpacity
+                  onPress={() => setShowSetupPin((prev) => !prev)}
+                  style={{ position: "absolute", right: 12, top: 0, bottom: 0, justifyContent: "center" }}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <Text style={{ color: themeColors.accent, fontSize: 11, fontWeight: "700" }}>
+                    {showSetupPin ? "HIDE" : "SHOW"}
+                  </Text>
+                </TouchableOpacity>
+              </View>
 
-              <TextInput
-                style={styles.pinInputField}
-                placeholder="Confirm Security PIN"
-                placeholderTextColor="#64748b"
-                value={setupPinConfirm}
-                onChangeText={(t) => {
-                  setSetupPinConfirm(t.replace(/\D/g, "").slice(0, 8));
-                  setPinErrorMessage(null);
-                }}
-                keyboardType="number-pad"
-                secureTextEntry={true}
-                maxLength={8}
-              />
+              <View style={{ width: "100%", position: "relative", marginBottom: 10 }}>
+                <TextInput
+                  style={[styles.pinInputField, { marginBottom: 0, paddingRight: 58 }]}
+                  placeholder="Confirm Security PIN"
+                  placeholderTextColor="#64748b"
+                  value={setupPinConfirm}
+                  onChangeText={(t) => {
+                    setSetupPinConfirm(t.replace(/\D/g, "").slice(0, 8));
+                    setPinErrorMessage(null);
+                  }}
+                  keyboardType="number-pad"
+                  secureTextEntry={!showSetupPinConfirm}
+                  maxLength={8}
+                />
+                <TouchableOpacity
+                  onPress={() => setShowSetupPinConfirm((prev) => !prev)}
+                  style={{ position: "absolute", right: 12, top: 0, bottom: 0, justifyContent: "center" }}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <Text style={{ color: themeColors.accent, fontSize: 11, fontWeight: "700" }}>
+                    {showSetupPinConfirm ? "HIDE" : "SHOW"}
+                  </Text>
+                </TouchableOpacity>
+              </View>
 
               <TouchableOpacity style={styles.primaryUnlockButton} onPress={handleSaveMasterPin}>
                 <Text style={styles.primaryUnlockButtonText}>SAVE PIN & UNLOCK APP</Text>
@@ -1892,20 +1936,31 @@ export default function AuthenticatorScreen() {
 
             {masterPin && (
               <View style={styles.pinUnlockGroup}>
-                <TextInput
-                  style={styles.pinInputField}
-                  placeholder="Enter Master Security PIN"
-                  placeholderTextColor="#64748b"
-                  value={enteredPin}
-                  onChangeText={(t) => {
-                    setEnteredPin(t.replace(/\D/g, "").slice(0, 8));
-                    setPinErrorMessage(null);
-                  }}
-                  keyboardType="number-pad"
-                  secureTextEntry={true}
-                  maxLength={8}
-                  onSubmitEditing={handleUnlockWithPin}
-                />
+                <View style={{ width: "100%", position: "relative", marginBottom: 10 }}>
+                  <TextInput
+                    style={[styles.pinInputField, { marginBottom: 0, paddingRight: 58 }]}
+                    placeholder="Enter Master Security PIN"
+                    placeholderTextColor="#64748b"
+                    value={enteredPin}
+                    onChangeText={(t) => {
+                      setEnteredPin(t.replace(/\D/g, "").slice(0, 8));
+                      setPinErrorMessage(null);
+                    }}
+                    keyboardType="number-pad"
+                    secureTextEntry={!showEnteredPin}
+                    maxLength={8}
+                    onSubmitEditing={handleUnlockWithPin}
+                  />
+                  <TouchableOpacity
+                    onPress={() => setShowEnteredPin((prev) => !prev)}
+                    style={{ position: "absolute", right: 12, top: 0, bottom: 0, justifyContent: "center" }}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  >
+                    <Text style={{ color: themeColors.accent, fontSize: 11, fontWeight: "700" }}>
+                      {showEnteredPin ? "HIDE" : "SHOW"}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
 
                 {pinErrorMessage && (
                   <View style={styles.pinErrorBanner}>
@@ -2398,14 +2453,25 @@ export default function AuthenticatorScreen() {
                     onChangeText={setLoginEmail}
                   />
 
-                  <TextInput
-                    style={[styles.pinInputField, { marginBottom: 12, textAlign: "left", letterSpacing: 0 }]}
-                    placeholder="Password"
-                    placeholderTextColor={themeColors.textMuted}
-                    secureTextEntry={true}
-                    value={loginPassword}
-                    onChangeText={setLoginPassword}
-                  />
+                  <View style={{ width: "100%", position: "relative", marginBottom: 12 }}>
+                    <TextInput
+                      style={[styles.pinInputField, { marginBottom: 0, paddingRight: 58, textAlign: "left", letterSpacing: 0 }]}
+                      placeholder="Password"
+                      placeholderTextColor={themeColors.textMuted}
+                      secureTextEntry={!showLoginPassword}
+                      value={loginPassword}
+                      onChangeText={setLoginPassword}
+                    />
+                    <TouchableOpacity
+                      onPress={() => setShowLoginPassword((prev) => !prev)}
+                      style={{ position: "absolute", right: 12, top: 0, bottom: 0, justifyContent: "center" }}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    >
+                      <Text style={{ color: themeColors.accent, fontSize: 11, fontWeight: "700" }}>
+                        {showLoginPassword ? "HIDE" : "SHOW"}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
 
                   {/* Preset 5-Challenge Image-Selection Captcha */}
                   <ImageCaptcha

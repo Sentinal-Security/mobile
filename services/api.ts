@@ -148,6 +148,29 @@ export async function fetchBoundDevices(
   }
 }
 
+export async function syncMobilePin(payload: {
+  email: string;
+  ssoToken?: string | null;
+  deviceUuid?: string | null;
+  pin: string;
+}): Promise<{ success: boolean }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${API_BASE_URL}/api/mfa/mobile-pin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    return await res.json();
+  } catch {
+    return { success: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function fetchAccountActivity(params: {
   email: string;
   totpCode: string;
