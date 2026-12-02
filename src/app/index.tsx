@@ -940,6 +940,10 @@ export default function AuthenticatorScreen() {
       setIsVaultUnlocked(true);
       return;
     }
+    if (!cleanPin) {
+      setPinErrorMessage("Please enter your PIN.");
+      return;
+    }
     if (verifyHashedPin(cleanPin, masterPin)) {
       await resetPinFailures();
       setPinLockoutUntil(0);
@@ -1829,6 +1833,9 @@ export default function AuthenticatorScreen() {
                   }}
                   keyboardType="number-pad"
                   secureTextEntry={!showSetupPin}
+                  autoComplete="off"
+                  autoCorrect={false}
+                  textContentType="none"
                   maxLength={8}
                 />
                 <TouchableOpacity
@@ -1854,6 +1861,9 @@ export default function AuthenticatorScreen() {
                   }}
                   keyboardType="number-pad"
                   secureTextEntry={!showSetupPinConfirm}
+                  autoComplete="off"
+                  autoCorrect={false}
+                  textContentType="none"
                   maxLength={8}
                 />
                 <TouchableOpacity
@@ -1960,6 +1970,9 @@ export default function AuthenticatorScreen() {
                     }}
                     keyboardType="number-pad"
                     secureTextEntry={!showEnteredPin}
+                    autoComplete="off"
+                    autoCorrect={false}
+                    textContentType="none"
                     maxLength={8}
                     onSubmitEditing={handleUnlockWithPin}
                   />
