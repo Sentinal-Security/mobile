@@ -307,9 +307,16 @@ export function verifyHashedPin(enteredPin: string, storedValue: string): boolea
     return enteredPin === storedValue;
   }
   const parts = storedValue.split("$");
-  if (parts.length !== 4) return false;
-  const salt = parts[1];
-  return hashPinWithSalt(enteredPin, salt) === storedValue;
+  if (parts.length === 4) {
+    const salt = parts[1];
+    return hashPinWithSalt(enteredPin, salt) === storedValue;
+  }
+  if (parts.length === 3) {
+    const salt = parts[1];
+    const expectedParts = hashPinWithSalt(enteredPin, salt).split("$");
+    return expectedParts.length === 4 && `${expectedParts[2]}${expectedParts[3]}` === parts[2];
+  }
+  return false;
 }
 
 export async function loadMasterPin(): Promise<string | null> {

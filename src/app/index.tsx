@@ -947,7 +947,7 @@ export default function AuthenticatorScreen() {
     if (verifyHashedPin(cleanPin, masterPin)) {
       await resetPinFailures();
       setPinLockoutUntil(0);
-      if (!masterPin.startsWith("v1$")) {
+      if (!masterPin.startsWith("v1$") || masterPin.split("$").length !== 4) {
         const migrated = await saveMasterPin(cleanPin);
         if (migrated) setMasterPin(migrated);
       }
