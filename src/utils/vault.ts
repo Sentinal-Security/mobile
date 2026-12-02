@@ -156,7 +156,7 @@ export async function saveAccountsToVault(accounts: TotpAccount[]): Promise<bool
 }
 
 export async function loadVaultSettings(): Promise<VaultSettings> {
-  const defaultSettings: VaultSettings = { requireBiometrics: true };
+  const defaultSettings: VaultSettings = { requireBiometrics: false };
   try {
     const isSecureAvailable = await isHardwareVaultAvailable();
     if (isSecureAvailable) {

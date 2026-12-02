@@ -278,7 +278,7 @@ export default function AuthenticatorScreen() {
         }
 
         const settings = (await withTimeout(loadVaultSettings(), 2000)) ?? {
-          requireBiometrics: true,
+          requireBiometrics: false,
         };
         enforceBio = settings.requireBiometrics;
         if (isMounted) {
@@ -665,10 +665,6 @@ export default function AuthenticatorScreen() {
     const appStateSub = AppState.addEventListener("change", (nextState) => {
       if (nextState === "active") {
         setRemainingSeconds(getSecondsRemaining());
-      } else if (nextState === "background" && (requireBiometrics || masterPin)) {
-        setIsVaultUnlocked(false);
-        setEnteredPin("");
-        setPinErrorMessage(null);
       }
     });
 
@@ -1132,6 +1128,9 @@ export default function AuthenticatorScreen() {
           Alert.alert("Authorization Denied", "Sign-in request denied.");
         }
       } else {
+        if (res.status === 409 || res.status === 410) {
+          setPendingChallenge(null);
+        }
         Alert.alert("Verification Error", json.message || "Failed to process authorization.");
       }
     } catch {
