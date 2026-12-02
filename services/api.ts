@@ -227,7 +227,7 @@ export async function recordMobileTelemetry(payload: {
 export async function loginMobileAccount(
   email: string,
   password: string
-): Promise<{ success: boolean; message?: string; user?: MobileSessionUser }> {
+): Promise<{ success: boolean; mfaRequired?: boolean; message?: string; user?: MobileSessionUser }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
   try {
@@ -240,6 +240,52 @@ export async function loginMobileAccount(
     const json = await res.json();
     if (!json.success) {
       return { success: false, message: json.message || "Invalid email or password." };
+    }
+    if (json.mfaRequired) {
+      return {
+        success: true,
+        mfaRequired: true,
+        message: json.message || "A 6-digit verification code has been sent to your email.",
+      };
+    }
+    return {
+      success: true,
+      message: json.message,
+      user: {
+        userId: Number(json.userId),
+        email: String(json.email || email).trim().toLowerCase(),
+        fullName: String(json.fullName || email),
+        role: json.role,
+        company: json.company,
+        mfaEnabled: Boolean(json.mfaEnabled),
+        mfaSecret: json.mfaSecret || undefined,
+        ssoToken: json.ssoToken,
+        profilePicture: json.profilePicture ?? null,
+      },
+    };
+  } catch {
+    return { success: false, message: "Cannot reach backend server. Check your internet connection." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function verifyMobileLoginOtp(
+  email: string,
+  code: string
+): Promise<{ success: boolean; message?: string; user?: MobileSessionUser }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const res = await fetch(`${API_BASE_URL}/api/auth/mobile-login/verify-otp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: email.trim().toLowerCase(), code: code.trim() }),
+      signal: controller.signal,
+    });
+    const json = await res.json();
+    if (!json.success) {
+      return { success: false, message: json.message || "Invalid or expired verification code." };
     }
     return {
       success: true,
