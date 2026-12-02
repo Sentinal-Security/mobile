@@ -45,6 +45,7 @@ import {
   type BoundDevice,
   fetchAccountActivity,
   loginMobileAccount,
+  verifyMobileLoginOtp,
   logoutMobileSession,
   fetchPersonalAuditLogs,
   WEB_PORTAL_URL,
@@ -177,6 +178,10 @@ export default function AuthenticatorScreen() {
   const [loginPassword, setLoginPassword] = useState("");
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginOtpStep, setLoginOtpStep] = useState(false);
+  const [loginOtpCode, setLoginOtpCode] = useState("");
+  const [loginOtpInfo, setLoginOtpInfo] = useState<string | null>(null);
+  const [loginOtpResending, setLoginOtpResending] = useState(false);
   const [mobileCaptchaVerified, setMobileCaptchaVerified] = useState(false);
   const [captchaIndex, setCaptchaIndex] = useState(0);
   const [themeMode, setThemeMode] = useState<"dark" | "light">("dark");
@@ -494,26 +499,7 @@ export default function AuthenticatorScreen() {
     }
   }, [activeSessionUser?.userId]);
 
-  const handleMobileSignIn = async () => {
-    if (!loginEmail.trim() || !loginPassword) {
-      setLoginError("Please enter your email and password.");
-      return;
-    }
-    if (!mobileCaptchaVerified) {
-      setLoginError("Please complete the human verification captcha.");
-      return;
-    }
-    setLoginLoading(true);
-    setLoginError(null);
-    const res = await loginMobileAccount(loginEmail, loginPassword);
-    setLoginLoading(false);
-
-    if (!res.success || !res.user) {
-      setLoginError(res.message || "Invalid email or password.");
-      return;
-    }
-
-    const signedUser = res.user;
+  const completeMobileSignIn = async (signedUser: MobileSessionUser) => {
     const merged = [
       signedUser,
       ...signedInAccounts.filter((a) => a.email.toLowerCase() !== signedUser.email.toLowerCase()),
@@ -569,7 +555,78 @@ export default function AuthenticatorScreen() {
     setShowAccountSwitcherModal(false);
     setLoginEmail("");
     setLoginPassword("");
+    setLoginOtpStep(false);
+    setLoginOtpCode("");
+    setLoginOtpInfo(null);
     resetMobileCaptcha();
+  };
+
+  const handleMobileSignIn = async () => {
+    if (!loginEmail.trim() || !loginPassword) {
+      setLoginError("Please enter your email and password.");
+      return;
+    }
+    if (!mobileCaptchaVerified) {
+      setLoginError("Please complete the human verification captcha.");
+      return;
+    }
+    setLoginLoading(true);
+    setLoginError(null);
+    setLoginOtpInfo(null);
+    const res = await loginMobileAccount(loginEmail, loginPassword);
+    setLoginLoading(false);
+
+    if (!res.success) {
+      setLoginError(res.message || "Invalid email or password.");
+      return;
+    }
+
+    if (res.mfaRequired) {
+      setLoginOtpStep(true);
+      setLoginOtpCode("");
+      setLoginOtpInfo(
+        res.message || `We sent a 6-digit verification code to ${loginEmail.trim().toLowerCase()}.`
+      );
+      return;
+    }
+
+    if (!res.user) {
+      setLoginError(res.message || "Unable to complete sign-in.");
+      return;
+    }
+
+    await completeMobileSignIn(res.user);
+  };
+
+  const handleVerifyMobileOtp = async () => {
+    const cleanCode = loginOtpCode.trim();
+    if (!/^\d{6}$/.test(cleanCode)) {
+      setLoginError("Please enter the 6-digit verification code from your email.");
+      return;
+    }
+    setLoginLoading(true);
+    setLoginError(null);
+    const res = await verifyMobileLoginOtp(loginEmail, cleanCode);
+    setLoginLoading(false);
+
+    if (!res.success || !res.user) {
+      setLoginError(res.message || "Invalid or expired verification code.");
+      return;
+    }
+
+    await completeMobileSignIn(res.user);
+  };
+
+  const handleResendMobileOtp = async () => {
+    setLoginOtpResending(true);
+    setLoginError(null);
+    const res = await loginMobileAccount(loginEmail, loginPassword);
+    setLoginOtpResending(false);
+    if (!res.success) {
+      setLoginError(res.message || "Failed to resend verification code.");
+      return;
+    }
+    setLoginOtpInfo("A new 6-digit verification code has been sent to your email.");
   };
 
   const handleSwitchAccount = async (email: string) => {
@@ -2790,11 +2847,17 @@ export default function AuthenticatorScreen() {
                   <View style={styles.pushHeaderRow}>
                     <View style={styles.pushStatusDot} />
                     <Text style={styles.pushModalTitle}>
-                      {activeSessionUser ? "ADD SENTINEL ACCOUNT" : "SIGN IN TO SENTINEL"}
+                      {loginOtpStep
+                        ? "EMAIL OTP VERIFICATION"
+                        : activeSessionUser
+                        ? "ADD SENTINEL ACCOUNT"
+                        : "SIGN IN TO SENTINEL"}
                     </Text>
                   </View>
                   <Text style={styles.pushPromptText}>
-                    Sign in with your Sentinel Web account. New users must register on the Web Portal first.
+                    {loginOtpStep
+                      ? loginOtpInfo || `Enter the 6-digit verification code sent to ${loginEmail.trim().toLowerCase()}.`
+                      : "Sign in with your Sentinel Web account. New users must register on the Web Portal first."}
                   </Text>
 
                   {loginError && (
@@ -2803,74 +2866,122 @@ export default function AuthenticatorScreen() {
                     </View>
                   )}
 
-                  <TextInput
-                    style={[styles.pinInputField, { marginBottom: 10, textAlign: "left", letterSpacing: 0 }]}
-                    placeholder="Email address"
-                    placeholderTextColor={themeColors.textMuted}
-                    autoCapitalize="none"
-                    keyboardType="email-address"
-                    value={loginEmail}
-                    onChangeText={setLoginEmail}
-                  />
+                  {loginOtpStep ? (
+                    <>
+                      <TextInput
+                        style={[styles.pinInputField, { marginBottom: 12, textAlign: "center", letterSpacing: 6 }]}
+                        placeholder="000000"
+                        placeholderTextColor={themeColors.textMuted}
+                        keyboardType="number-pad"
+                        maxLength={6}
+                        value={loginOtpCode}
+                        onChangeText={setLoginOtpCode}
+                      />
 
-                  <View style={{ width: "100%", position: "relative", marginBottom: 12 }}>
-                    <TextInput
-                      style={[styles.pinInputField, { marginBottom: 0, paddingRight: 58, textAlign: "left", letterSpacing: 0 }]}
-                      placeholder="Password"
-                      placeholderTextColor={themeColors.textMuted}
-                      secureTextEntry={!showLoginPassword}
-                      value={loginPassword}
-                      onChangeText={setLoginPassword}
-                    />
-                    <TouchableOpacity
-                      onPress={() => setShowLoginPassword((prev) => !prev)}
-                      style={{ position: "absolute", right: 12, top: 0, bottom: 0, justifyContent: "center" }}
-                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    >
-                      <Text style={{ color: themeColors.accent, fontSize: 11, fontWeight: "700" }}>
-                        {showLoginPassword ? "HIDE" : "SHOW"}
-                      </Text>
-                    </TouchableOpacity>
-                  </View>
+                      <TouchableOpacity
+                        disabled={loginLoading}
+                        style={[styles.primaryUnlockButton, { marginBottom: 8 }]}
+                        onPress={handleVerifyMobileOtp}
+                      >
+                        <Text style={styles.primaryUnlockButtonText}>
+                          {loginLoading ? "VERIFYING..." : "VERIFY & SIGN IN"}
+                        </Text>
+                      </TouchableOpacity>
 
-                  {/* Preset 5-Challenge Image-Selection Captcha */}
-                  <ImageCaptcha
-                    verified={mobileCaptchaVerified}
-                    onVerifyChange={(next) => {
-                      setMobileCaptchaVerified(next);
-                      if (next) setLoginError(null);
-                    }}
-                    challengeIndex={captchaIndex}
-                    onCycleChallenge={() =>
-                      setCaptchaIndex((prev) => (prev + 1) % IMAGE_CAPTCHA_POOL_LENGTH)
-                    }
-                    themeColors={themeColors}
-                  />
+                      <TouchableOpacity
+                        disabled={loginOtpResending}
+                        style={[styles.portalHelperButton, { marginBottom: 8 }]}
+                        onPress={handleResendMobileOtp}
+                      >
+                        <Text style={styles.portalHelperButtonText}>
+                          {loginOtpResending ? "SENDING CODE..." : "RESEND CODE"}
+                        </Text>
+                      </TouchableOpacity>
 
-                  <TouchableOpacity
-                    disabled={loginLoading}
-                    style={[styles.primaryUnlockButton, { marginBottom: 8 }]}
-                    onPress={handleMobileSignIn}
-                  >
-                    <Text style={styles.primaryUnlockButtonText}>
-                      {loginLoading ? "SIGNING IN..." : "SIGN IN"}
-                    </Text>
-                  </TouchableOpacity>
+                      <TouchableOpacity
+                        style={styles.portalHelperButton}
+                        onPress={() => {
+                          setLoginOtpStep(false);
+                          setLoginOtpCode("");
+                          setLoginOtpInfo(null);
+                          setLoginError(null);
+                        }}
+                      >
+                        <Text style={styles.portalHelperButtonText}>BACK TO SIGN IN</Text>
+                      </TouchableOpacity>
+                    </>
+                  ) : (
+                    <>
+                      <TextInput
+                        style={[styles.pinInputField, { marginBottom: 10, textAlign: "left", letterSpacing: 0 }]}
+                        placeholder="Email address"
+                        placeholderTextColor={themeColors.textMuted}
+                        autoCapitalize="none"
+                        keyboardType="email-address"
+                        value={loginEmail}
+                        onChangeText={setLoginEmail}
+                      />
 
-                  <TouchableOpacity
-                    style={[styles.portalHelperButton, { marginBottom: 8 }]}
-                    onPress={() => Linking.openURL(`${WEB_PORTAL_URL}/register`)}
-                  >
-                    <Text style={styles.portalHelperButtonText}>REGISTER ON WEB PORTAL</Text>
-                  </TouchableOpacity>
+                      <View style={{ width: "100%", position: "relative", marginBottom: 12 }}>
+                        <TextInput
+                          style={[styles.pinInputField, { marginBottom: 0, paddingRight: 58, textAlign: "left", letterSpacing: 0 }]}
+                          placeholder="Password"
+                          placeholderTextColor={themeColors.textMuted}
+                          secureTextEntry={!showLoginPassword}
+                          value={loginPassword}
+                          onChangeText={setLoginPassword}
+                        />
+                        <TouchableOpacity
+                          onPress={() => setShowLoginPassword((prev) => !prev)}
+                          style={{ position: "absolute", right: 12, top: 0, bottom: 0, justifyContent: "center" }}
+                          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                        >
+                          <Text style={{ color: themeColors.accent, fontSize: 11, fontWeight: "700" }}>
+                            {showLoginPassword ? "HIDE" : "SHOW"}
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
 
-                  {activeSessionUser && (
-                    <TouchableOpacity
-                      style={styles.portalHelperButton}
-                      onPress={() => setShowAccountLoginModal(false)}
-                    >
-                      <Text style={styles.portalHelperButtonText}>CANCEL</Text>
-                    </TouchableOpacity>
+                      {/* Preset 5-Challenge Image-Selection Captcha */}
+                      <ImageCaptcha
+                        verified={mobileCaptchaVerified}
+                        onVerifyChange={(next) => {
+                          setMobileCaptchaVerified(next);
+                          if (next) setLoginError(null);
+                        }}
+                        challengeIndex={captchaIndex}
+                        onCycleChallenge={() =>
+                          setCaptchaIndex((prev) => (prev + 1) % IMAGE_CAPTCHA_POOL_LENGTH)
+                        }
+                        themeColors={themeColors}
+                      />
+
+                      <TouchableOpacity
+                        disabled={loginLoading}
+                        style={[styles.primaryUnlockButton, { marginBottom: 8 }]}
+                        onPress={handleMobileSignIn}
+                      >
+                        <Text style={styles.primaryUnlockButtonText}>
+                          {loginLoading ? "SIGNING IN..." : "SIGN IN"}
+                        </Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={[styles.portalHelperButton, { marginBottom: 8 }]}
+                        onPress={() => Linking.openURL(`${WEB_PORTAL_URL}/register`)}
+                      >
+                        <Text style={styles.portalHelperButtonText}>REGISTER ON WEB PORTAL</Text>
+                      </TouchableOpacity>
+
+                      {activeSessionUser && (
+                        <TouchableOpacity
+                          style={styles.portalHelperButton}
+                          onPress={() => setShowAccountLoginModal(false)}
+                        >
+                          <Text style={styles.portalHelperButtonText}>CANCEL</Text>
+                        </TouchableOpacity>
+                      )}
+                    </>
                   )}
                 </View>
               </ScrollView>
